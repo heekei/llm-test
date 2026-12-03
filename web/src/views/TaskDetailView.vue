@@ -187,13 +187,25 @@ async function runTargets() {
   const id = taskId.value;
   streamingTaskId = id;
   missingRunLookups = 3;
+  const simple = task.value?.mode === 'simple';
   runStore.startRun(id, targets.value);
-  await startStream(getRunStreamUrl(id), {
-    targets: targets.value.map((t) => ({
-      providerId: t.providerId,
-      modelId: t.modelId,
+  const stream = startStream(getRunStreamUrl(id), {
+    targets: targets.value.map(({ providerId, modelId, reasoningEffort }) => ({
+      providerId,
+      modelId,
+      ...(simple && reasoningEffort !== undefined ? { reasoningEffort } : {}),
     })),
   });
+  if (simple) {
+    const defaults = task.value?.defaultTargets ?? [];
+    targets.value = targets.value.map(target => ({
+      ...target,
+      reasoningEffort: defaults.find(saved =>
+        saved.providerId === target.providerId && saved.modelId === target.modelId,
+      )?.reasoningEffort,
+    }));
+  }
+  await stream;
   if (!signal.aborted) await loadTask(true);
 }
 
@@ -581,8 +593,11 @@ watch(taskId, async (id, _previous, onCleanup) => {
 
       <el-card>
         <h2>{{ t('taskDetail.runOnModels') }}</h2>
-        <p class="section-desc">{{ t('taskDetail.runOnModelsDesc') }}</p>
-        <ModelSelector v-model:targets="targets" />
+        <p class="section-desc">
+          {{ t('taskDetail.runOnModelsDesc') }}
+          <template v-if="task.mode === 'simple'">{{ t('taskDetail.reasoningOverrideHint') }}</template>
+        </p>
+        <ModelSelector v-model:targets="targets" :allow-reasoning-effort="task.mode === 'simple'" />
         <div class="run-actions">
           <el-button
             type="primary"

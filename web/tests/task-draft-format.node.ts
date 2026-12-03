@@ -88,6 +88,20 @@ test('附件只允许安全显示名，不保存原件或路径', () => {
   }
 });
 
+test('草稿保留逐模型档位，仍可读取没有档位的旧目标', () => {
+  const specified = { ...target, reasoningEffort: 'low' as const };
+  const draft = { ...empty, targets: [specified, { ...target, modelId: 'legacy' }] };
+  assert.deepEqual(decodeTaskDraft(encodeTaskDraft(draft)), draft);
+  assert.deepEqual(decodeTaskDraft(file({ targets: [target] })).targets, [target]);
+});
+
+test('拒绝草稿中的无效逐模型档位', () => {
+  for (const reasoningEffort of ['xhigh', '', null, 2]) {
+    const targets = [{ ...target, reasoningEffort }];
+    assert.throws(() => decodeTaskDraft(file({ targets })));
+  }
+});
+
 test('已选目标的 providerId 和 modelId 必须非空且组合唯一', () => {
   const distinct = [target, { ...target, providerId: 'p2' }, { ...target, modelId: 'm2' }];
   assert.deepEqual(decodeTaskDraft(file({ targets: distinct })).targets, distinct);

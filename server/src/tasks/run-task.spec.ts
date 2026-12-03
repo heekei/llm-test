@@ -1,6 +1,7 @@
 import { BadRequestException, ValidationPipe } from '@nestjs/common';
 import { Subject } from 'rxjs';
 import { RunTaskDto } from './dto/run-task.dto';
+import { CreateTaskDto } from './dto/task.dto';
 import { TasksService } from './tasks.service';
 
 const target = { providerId: 'p', modelId: 'manual-model' };
@@ -9,6 +10,24 @@ describe('运行目标校验', () => {
   const pipe = new ValidationPipe({ transform: true, whitelist: true });
   const validate = (targets: unknown) =>
     pipe.transform({ targets }, { type: 'body', metatype: RunTaskDto });
+  const validateDefaultTarget = (value: Record<string, unknown>) =>
+    pipe.transform({ title: 'test', prompt: 'question', defaultTargets: [value] }, {
+      type: 'body', metatype: CreateTaskDto,
+    });
+
+  it.each(['low', 'medium', 'high'])('创建与运行都保留目标档位 %s', async (reasoningEffort) => {
+    const specified = { ...target, reasoningEffort };
+    const preset = { ...specified, providerName: 'Test provider' };
+    await expect(validate([specified])).resolves.toEqual({ targets: [specified] });
+    await expect(validateDefaultTarget(preset)).resolves.toMatchObject({ defaultTargets: [preset] });
+  });
+
+  it.each(['', 'xhigh', null, 1])('创建与运行都拒绝无效目标档位 %j', async (reasoningEffort) => {
+    const specified = { ...target, reasoningEffort };
+    await expect(validate([specified])).rejects.toBeInstanceOf(BadRequestException);
+    await expect(validateDefaultTarget({ ...specified, providerName: 'Test provider' }))
+      .rejects.toBeInstanceOf(BadRequestException);
+  });
 
   it.each([
     ['空列表', []],

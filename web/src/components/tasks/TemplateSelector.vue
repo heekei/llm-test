@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue';
+import { ref, computed, nextTick } from 'vue';
 import { useI18n } from 'vue-i18n';
+import type { ButtonInstance } from 'element-plus';
 import { TASK_TEMPLATES, type TaskTemplate } from '../../data/templates';
 
+const props = defineProps<{ confirmReplacement: boolean }>();
 const emit = defineEmits<{
   (e: 'select', template: TaskTemplate): void;
 }>();
@@ -10,6 +12,10 @@ const emit = defineEmits<{
 const { t } = useI18n();
 
 const showDialog = ref(false);
+const trigger = ref<ButtonInstance>();
+const keepButton = ref<ButtonInstance>();
+const pendingTemplate = ref<TaskTemplate>();
+const dialogTitle = computed(() => t(pendingTemplate.value ? 'tasks.templateReplaceTitle' : 'tasks.templateDialogTitle'));
 const selectedCategory = ref<string>('all');
 
 const categories = [
@@ -31,6 +37,7 @@ const filteredTemplates = computed(() => {
 });
 
 function openDialog() {
+  pendingTemplate.value = undefined;
   showDialog.value = true;
 }
 
@@ -38,70 +45,92 @@ function closeDialog() {
   showDialog.value = false;
 }
 
-function selectTemplate(template: TaskTemplate) {
-  emit('select', template);
+function applyTemplate(template: TaskTemplate) {
   closeDialog();
+  emit('select', template);
 }
 
-defineExpose({ openDialog });
+async function selectTemplate(template: TaskTemplate) {
+  if (!props.confirmReplacement) {
+    applyTemplate(template);
+    return;
+  }
+  pendingTemplate.value = template;
+  await nextTick();
+  keepButton.value?.ref?.focus();
+}
+
+function confirmTemplate() {
+  if (showDialog.value && pendingTemplate.value) applyTemplate(pendingTemplate.value);
+}
+
+function restoreFocus() {
+  trigger.value?.ref?.focus();
+}
 </script>
 
 <template>
   <div>
-    <el-button @click="openDialog">
+    <el-button ref="trigger" size="small" native-type="button" @click="openDialog">
       {{ t('tasks.templateButton') }}
     </el-button>
 
     <el-dialog
       v-model="showDialog"
-      :title="t('tasks.templateDialogTitle')"
-      width="900px"
+      :title="dialogTitle"
+      width="min(900px, calc(100% - 32px))"
       :close-on-click-modal="false"
-      @close="closeDialog"
+      @close-auto-focus="restoreFocus"
     >
       <template #header>
-        <h2>{{ t('tasks.templateDialogTitle') }}</h2>
+        <h2>{{ dialogTitle }}</h2>
       </template>
 
-      <div class="category-filter">
-        <el-button
-          v-for="cat in categories"
-          :key="cat.value"
-          :type="selectedCategory === cat.value ? 'primary' : 'default'"
-          size="small"
-          round
-          @click="selectedCategory = cat.value"
-        >
-          {{ t(cat.labelKey) }}
-        </el-button>
-      </div>
+      <p v-if="pendingTemplate" class="template-warning">
+        {{ t('tasks.templateReplaceWarning', { title: pendingTemplate.title }) }}
+      </p>
+      <template v-else>
+        <div class="category-filter">
+          <el-button
+            v-for="cat in categories"
+            :key="cat.value"
+            :type="selectedCategory === cat.value ? 'primary' : 'default'"
+            :aria-pressed="selectedCategory === cat.value"
+            size="small"
+            round
+            @click="selectedCategory = cat.value"
+          >
+            {{ t(cat.labelKey) }}
+          </el-button>
+        </div>
 
-      <div class="templates-grid">
-        <el-card
-          v-for="template in filteredTemplates"
-          :key="template.title"
-          class="template-card"
-          shadow="hover"
-          @click="selectTemplate(template)"
-        >
-          <div class="template-header">
-            <h3>{{ template.title }}</h3>
-            <div class="template-tags">
-              <el-tag v-if="template.mode === 'agentic'" size="small" type="danger" effect="dark">Agent</el-tag>
-              <el-tag size="small" :type="template.category === 'reasoning' ? 'primary' : template.category === 'coding' ? 'primary' : template.category === 'agentic' ? 'danger' : template.category === 'creative' ? 'warning' : template.category === 'knowledge' ? 'success' : template.category === 'safety' ? 'danger' : 'info'">
-                {{ t(`categories.${template.category}`) }}
-              </el-tag>
+        <div class="templates-grid">
+          <el-card v-for="template in filteredTemplates" :key="template.title" class="template-card" shadow="never">
+            <div class="template-header">
+              <h3>
+                <button type="button" class="template-choice" @click="selectTemplate(template)">{{ template.title }}</button>
+              </h3>
+              <div class="template-tags">
+                <el-tag v-if="template.mode === 'agentic'" size="small" type="danger" effect="dark">Agent</el-tag>
+                <el-tag size="small" :type="template.category === 'reasoning' ? 'primary' : template.category === 'coding' ? 'primary' : template.category === 'agentic' ? 'danger' : template.category === 'creative' ? 'warning' : template.category === 'knowledge' ? 'success' : template.category === 'safety' ? 'danger' : 'info'">
+                  {{ t(`categories.${template.category}`) }}
+                </el-tag>
+              </div>
             </div>
-          </div>
-          <p class="template-desc">{{ template.description }}</p>
-          <div class="template-preview">
-            {{ template.prompt.slice(0, 120) }}{{ template.prompt.length > 120 ? '...' : '' }}
-          </div>
-        </el-card>
-      </div>
+            <p class="template-desc">{{ template.description }}</p>
+            <div class="template-preview">
+              {{ template.prompt.slice(0, 120) }}{{ template.prompt.length > 120 ? '...' : '' }}
+            </div>
+          </el-card>
+        </div>
+      </template>
 
       <template #footer>
-        <el-button @click="closeDialog">{{ t('tasks.templateCancel') }}</el-button>
+        <template v-if="pendingTemplate">
+          <el-button ref="keepButton" @click="closeDialog">{{ t('tasks.templateKeep') }}</el-button>
+          <el-button type="primary" @click="confirmTemplate">{{ t('tasks.templateApply') }}</el-button>
+        </template>
+        <el-button v-else @click="closeDialog">{{ t('tasks.templateCancel') }}</el-button>
       </template>
     </el-dialog>
   </div>
@@ -122,12 +151,37 @@ defineExpose({ openDialog });
 }
 
 .template-card {
-  cursor: pointer;
-  transition: all 0.2s;
+  position: relative;
 }
 
 .template-card:hover {
-  transform: translateY(-2px);
+  border-color: var(--primary);
+}
+
+.template-card:focus-within {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.template-choice {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.template-choice::after {
+  position: absolute;
+  inset: 0;
+  content: '';
+}
+
+.template-warning {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .template-header {

@@ -69,12 +69,18 @@ function projectDraft(value: unknown, fromFile: boolean): TaskDraft {
 
   const targets: RunTarget[] = [];
   for (const entry of list(source.targets, 8)) {
-    const row = object(entry, fromFile ? ['providerId', 'providerName', 'modelId'] : undefined);
+    const row = object(entry, fromFile ? ['providerId', 'providerName', 'modelId', 'reasoningEffort'] : undefined);
     const providerId = text(row.providerId);
     const modelId = text(row.modelId);
+    const reasoningEffort = row.reasoningEffort;
     if (!providerId.trim() || !modelId.trim() ||
         targets.some(target => target.providerId === providerId && target.modelId === modelId)) invalid();
-    targets.push({ providerId, providerName: text(row.providerName), modelId });
+    if (reasoningEffort !== undefined && reasoningEffort !== 'low' &&
+        reasoningEffort !== 'medium' && reasoningEffort !== 'high') invalid();
+    targets.push({
+      providerId, providerName: text(row.providerName), modelId,
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+    });
   }
 
   // Free text is copied as-is. This is a field allowlist, not content redaction.

@@ -3,7 +3,15 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { lastValueFrom, of, Subject, tap, timeout, toArray } from 'rxjs';
+import { streamSimpleReasoning } from '../llm/adapters/simple-reasoning';
 import { TasksService } from './tasks.service';
+
+jest.mock('../llm/adapters/simple-reasoning', () => ({
+  streamSimpleReasoning: jest.fn(),
+}));
+const sdk = jest.mocked(streamSimpleReasoning);
+
+beforeEach(() => sdk.mockReset());
 
 const file = {
   filename: 'upload.csv',
@@ -153,6 +161,7 @@ it.each(['simple', 'agentic'] as const)(
     const targets = ['first', 'second'].map((modelId) => ({
       modelId,
       providerId: 'p',
+      ...(mode === 'agentic' ? { reasoningEffort: 'low' as const } : {}),
     }));
     const dir = mkdtempSync(join(tmpdir(), 'run-attachment-'));
     const bytes = '库存,37';
@@ -187,6 +196,53 @@ it.each(['simple', 'agentic'] as const)(
     expect(mode === 'simple' ? chat : agent).toHaveBeenCalledTimes(2);
   },
 );
+
+it('普通模式只为显式选档的目标用 SDK，并分别冻结各目标的配置', async () => {
+  const { db, chat, service } = fixture('simple');
+  sdk.mockImplementation(async function* () {
+    yield JSON.stringify({ kind: 'thinking', content: 'reason' });
+    yield JSON.stringify({ kind: 'text', content: 'sdk answer' });
+  });
+  const targets = [
+    { providerId: 'p', modelId: 'specified', reasoningEffort: 'low' as const },
+    { providerId: 'p', modelId: 'inherited' },
+  ];
+  const events = await lastValueFrom(service.runTaskStream('task', targets).pipe(toArray()));
+  expect(sdk).toHaveBeenCalledTimes(1);
+  expect(sdk).toHaveBeenCalledWith('openai', expect.objectContaining({
+    modelId: 'specified', signal: expect.any(AbortSignal),
+  }), 'low');
+  expect(chat).toHaveBeenCalledTimes(1);
+  expect(chat).toHaveBeenCalledWith(expect.objectContaining({
+    modelId: 'inherited', reasoningEffort: 'high',
+  }));
+  const [specified, inherited] = db.taskRun.create.mock.calls.map(
+    ([{ data }]) => JSON.parse(data.inputSnapshot),
+  );
+  expect(specified).toMatchObject({ reasoningEffort: 'high', targetReasoningEffort: 'low' });
+  expect(inherited).not.toHaveProperty('targetReasoningEffort');
+  expect(events.map(({ data }) => JSON.parse(data))).toEqual(expect.arrayContaining([
+    { type: 'thinking', runId: 'specified', content: 'reason' },
+    { type: 'delta', runId: 'specified', content: 'sdk answer' },
+  ]));
+});
+
+it('SDK 流失败时保存部分回答，不发送完成事件', async () => {
+  const { chat, finish, service } = fixture('simple');
+  sdk.mockImplementation(async function* () {
+    yield JSON.stringify({ kind: 'text', content: 'partial' });
+    throw new Error('供应商流未正常结束');
+  });
+  const targets = [{ providerId: 'p', modelId: 'failed', reasoningEffort: 'high' as const }];
+  const events = await lastValueFrom(service.runTaskStream('task', targets).pipe(toArray()));
+  expect(finish).toHaveBeenCalledWith('failed', expect.objectContaining({
+    status: 'error', output: 'partial', error: '供应商流未正常结束',
+  }));
+  expect(chat).not.toHaveBeenCalled();
+  expect(events.map(({ data }) => JSON.parse(data).type)).toEqual([
+    'created', 'delta', 'error', 'done',
+  ]);
+});
 
 it('失去写入权且没有已确认终态时只通知复查，不发布完成或中断', async () => {
   const { finish, service } = fixture('simple');

@@ -21,6 +21,7 @@ import {
   hasUniqueAttachmentNames,
 } from '../../common/attachment-name';
 import { Transform, Type } from 'class-transformer';
+import { REASONING_EFFORTS, type ReasoningEffort } from '../../common/reasoning-effort';
 
 const uniqueAttachmentNames = {
   name: 'uniqueAttachmentNames',
@@ -49,6 +50,10 @@ export class DefaultTargetInput {
 
   @IsString()
   modelId: string;
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsIn(REASONING_EFFORTS)
+  reasoningEffort?: ReasoningEffort;
 }
 
 export class CreateTaskDto {

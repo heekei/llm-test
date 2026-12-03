@@ -37,7 +37,7 @@ function clearPendingCreation(id: string) {
 </script>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, reactive } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, reactive } from 'vue';
 import { useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { ArrowLeft, Upload } from '@element-plus/icons-vue';
@@ -48,7 +48,7 @@ import { createTask, getTask, uploadAttachment } from '../api/tasks';
 import ModelSelector from '../components/tasks/ModelSelector.vue';
 import CriteriaEditor from '../components/tasks/CriteriaEditor.vue';
 import TemplateSelector from '../components/tasks/TemplateSelector.vue';
-import { ElMessage, ElMessageBox, type UploadFile, type UploadInstance } from 'element-plus';
+import { ElMessage, ElMessageBox, type InputInstance, type UploadFile, type UploadInstance } from 'element-plus';
 import { decodeTaskDraft, encodeTaskDraft, MAX_DRAFT_BYTES, type TaskDraft } from '../utils/taskDraft';
 
 const router = useRouter();
@@ -77,6 +77,28 @@ const modelSelector = ref<InstanceType<typeof ModelSelector>>();
 const skippedDraftTargets = ref(false);
 const saving = ref(false);
 const error = ref('');
+const titleInput = ref<InputInstance>();
+const promptInput = ref<InputInstance>();
+const showRequiredErrors = ref(false);
+const titleError = computed(() => showRequiredErrors.value && !form.title.trim() ? t('tasks.titleRequired') : '');
+const promptError = computed(() => showRequiredErrors.value && !form.prompt.trim() ? t('tasks.promptRequired') : '');
+const advancedSummary = computed(() => {
+  const items: string[] = [];
+  if (form.description?.trim()) items.push(t('tasks.description'));
+  if (form.systemPrompt?.trim()) items.push(t('tasks.systemPrompt'));
+  if (criteria.value.length) items.push(t('tasks.criteriaCount', criteria.value.length));
+  if (form.temperature != null && form.temperature !== 0.7) items.push(`${t('tasks.temperature')}: ${form.temperature}`);
+  if (form.maxTokens != null && form.maxTokens !== 4096) items.push(`${t('tasks.maxTokens')}: ${form.maxTokens}`);
+  if (form.thinkingBudgetTokens) items.push(`${t('tasks.thinkingBudgetTokens')}: ${form.thinkingBudgetTokens}`);
+  if (form.reasoningEffort) items.push(`${t('tasks.reasoningEffort')}: ${t(`modelSelector.reasoningLevels.${form.reasoningEffort}`)}`);
+  if (form.mode === 'agentic') items.push(t('tasks.agenticMode'));
+  if (form.tools?.length) items.push(`${t('tasks.enabledTools')}: ${form.tools.join(', ')}`);
+  if (form.maxIterations) items.push(`${t('tasks.maxIterations')}: ${form.maxIterations}`);
+  if (form.agentTimeoutSec) items.push(`${t('tasks.timeout')}: ${form.agentTimeoutSec}`);
+  if (form.dockerImage?.trim()) items.push(t('tasks.dockerImage'));
+  return items;
+});
+const hasTemplateInput = computed(() => Boolean(form.title.trim() || form.prompt.trim() || advancedSummary.value.length));
 type CreationReceipt = { state: 'checking' | 'notFound' | 'unavailable' } | { state: 'found'; taskId: string };
 const receipt = ref<CreationReceipt>();
 const pendingId = ref(loadPendingCreation());
@@ -263,10 +285,12 @@ function restoreDraft(draft: TaskDraft) {
   attachedFiles.value = [];
   uploadVersion.value++;
   draftAttachmentNames.value = draft.attachmentNames;
+  showRequiredErrors.value = false;
   error.value = '';
 }
 
 function applyTemplate(template: TaskTemplate) {
+  showRequiredErrors.value = false;
   form.title = template.title;
   form.description = template.description;
   form.prompt = template.prompt;
@@ -286,12 +310,13 @@ function applyTemplate(template: TaskTemplate) {
 async function handleSubmit() {
   if (submitBlocked.value) return;
   error.value = '';
-  if (!form.title.trim()) {
-    ElMessage.warning(t('tasks.titleRequired'));
-    return;
-  }
-  if (!form.prompt.trim()) {
-    ElMessage.warning(t('tasks.promptRequired'));
+  const firstInvalid = !form.title.trim() ? titleInput : !form.prompt.trim() ? promptInput : undefined;
+  if (firstInvalid) {
+    showRequiredErrors.value = true;
+    await nextTick();
+    const field = firstInvalid.value?.ref;
+    field?.scrollIntoView({ block: 'center' });
+    field?.focus({ preventScroll: true });
     return;
   }
   if (criteriaEditor.value?.invalid) return;
@@ -323,7 +348,11 @@ async function handleSubmit() {
     if (form.maxIterations) payload.maxIterations = form.maxIterations;
     if (form.agentTimeoutSec) payload.agentTimeoutSec = form.agentTimeoutSec;
     if (form.dockerImage) payload.dockerImage = form.dockerImage;
-    if (targets.value.length > 0) payload.defaultTargets = targets.value;
+    if (targets.value.length > 0) {
+      payload.defaultTargets = form.mode === 'simple'
+        ? targets.value
+        : targets.value.map(({ providerId, providerName, modelId }) => ({ providerId, providerName, modelId }));
+    }
 
     pendingId.value = requestId;
     rememberPendingCreation(requestId);
@@ -395,23 +424,21 @@ function removeAttachment(idx: number) {
 <template>
   <div class="page">
     <div class="page-header">
-      <div>
-        <el-button :icon="ArrowLeft" @click="goBack" text>{{ t('common.back') }}</el-button>
-        <h1>{{ t('tasks.createTask') }}</h1>
-      </div>
-      <TemplateSelector @select="applyTemplate" />
+      <el-button :icon="ArrowLeft" @click="goBack" text>{{ t('common.back') }}</el-button>
+      <h1>{{ t('tasks.createTask') }}</h1>
     </div>
 
     <el-card class="form-card">
       <div class="draft-toolbar">
-        <el-space wrap>
-          <el-button native-type="button" :disabled="attachingFile || restoringDraft" aria-describedby="draft-file-privacy" @click="saveDraftFile">
+        <div class="draft-actions">
+          <TemplateSelector :confirm-replacement="hasTemplateInput" @select="applyTemplate" />
+          <el-button size="small" native-type="button" :disabled="attachingFile || restoringDraft" aria-describedby="draft-file-privacy" @click="saveDraftFile">
             {{ t('tasks.draftFile.save') }}
           </el-button>
-          <el-button native-type="button" :disabled="fileActionBlocked" @click="chooseDraftFile">
+          <el-button size="small" native-type="button" :disabled="fileActionBlocked" @click="chooseDraftFile">
             {{ t('tasks.draftFile.load') }}
           </el-button>
-        </el-space>
+        </div>
         <p id="draft-file-privacy" class="form-hint">{{ t('tasks.draftFile.privacy') }}</p>
         <p v-if="pendingId" class="form-hint">{{ t('tasks.draftFile.pendingReceipt') }}</p>
       </div>
@@ -436,31 +463,33 @@ function removeAttachment(idx: number) {
       </el-alert>
 
       <el-form label-position="top" @submit.prevent="handleSubmit">
-        <el-form-item :label="t('tasks.title')" required>
-          <el-input v-model="form.title" :placeholder="t('tasks.titlePlaceholder')" />
-        </el-form-item>
-
-        <el-form-item :label="t('tasks.description')">
+        <el-form-item :label="t('tasks.title')" :error="titleError" required>
           <el-input
-            v-model="form.description"
-            type="textarea"
-            :rows="2"
-            :placeholder="t('tasks.descriptionPlaceholder')"
+            ref="titleInput"
+            v-model="form.title"
+            :placeholder="t('tasks.titlePlaceholder')"
+            aria-required="true"
+            :aria-invalid="titleError ? 'true' : undefined"
+            :aria-describedby="titleError ? 'task-title-error' : undefined"
           />
+          <template #error="{ error: message }"><p id="task-title-error" class="field-error">{{ message }}</p></template>
         </el-form-item>
 
-        <el-form-item :label="t('tasks.systemPrompt')">
+        <el-form-item :label="t('tasks.promptLabel')" :error="promptError" required>
           <el-input
-            v-model="form.systemPrompt"
+            ref="promptInput"
+            v-model="form.prompt"
             type="textarea"
-            :rows="3"
-            :placeholder="t('tasks.systemPromptPlaceholder')"
+            :rows="4"
+            :placeholder="t('tasks.promptPlaceholder')"
+            aria-required="true"
+            :aria-invalid="promptError ? 'true' : undefined"
+            :aria-describedby="promptError ? 'task-prompt-error' : undefined"
           />
-          <div class="form-hint">{{ t('tasks.systemPromptHint') }}</div>
+          <template #error="{ error: message }"><p id="task-prompt-error" class="field-error">{{ message }}</p></template>
         </el-form-item>
 
-        <el-form-item :label="t('tasks.promptLabel')" required>
-          <!-- Attachments -->
+        <div class="attachment-controls">
           <div v-if="attachedFiles.length > 0" class="attachment-list">
             <el-tag
               v-for="(f, i) in attachedFiles"
@@ -499,133 +528,160 @@ function removeAttachment(idx: number) {
                 {{ attachingFile ? t('tasks.uploading') : t('tasks.uploadButton') }}
               </el-button>
             </el-upload>
-            <span class="form-hint" style="margin-top:0;line-height:32px">{{ t('tasks.uploadHint') }}</span>
+            <span class="form-hint">{{ t('tasks.uploadHint') }}</span>
           </div>
-          <el-input
-            v-model="form.prompt"
-            type="textarea"
-            :rows="5"
-            :placeholder="t('tasks.promptPlaceholder')"
-          />
-          <div class="form-hint">{{ t('tasks.promptHint') }}</div>
-        </el-form-item>
+        </div>
 
-        <h3>{{ t('criteria.title') }}</h3>
-        <CriteriaEditor ref="criteriaEditor" v-model="criteria" />
-        <el-divider />
-        <el-row :gutter="16">
-          <el-col :span="12">
-            <el-form-item :label="t('tasks.temperature')">
+        <section aria-labelledby="task-model-targets" class="model-section">
+          <h2 id="task-model-targets">{{ t('tasks.modelTargets') }}</h2>
+          <p v-if="skippedDraftTargets" class="section-desc" role="status">{{ t('tasks.draftFile.skippedTargets') }}</p>
+          <ModelSelector ref="modelSelector" v-model:targets="targets" :allow-reasoning-effort="form.mode === 'simple'" />
+        </section>
+
+        <details class="advanced-settings">
+          <summary>
+            <span>{{ t('tasks.advancedSettings') }}</span>
+            <span class="advanced-hint">{{ t('tasks.advancedSettingsHint') }}</span>
+            <span v-if="advancedSummary.length" class="advanced-status">
+              <span v-for="item in advancedSummary" :key="item">{{ item }}</span>
+              <span v-if="criteriaEditor?.invalid" class="advanced-warning">{{ t('tasks.criteriaNeedAttention') }}</span>
+            </span>
+          </summary>
+          <div class="advanced-fields">
+            <el-form-item :label="t('tasks.description')">
+              <el-input
+                v-model="form.description"
+                type="textarea"
+                :rows="2"
+                :placeholder="t('tasks.descriptionPlaceholder')"
+              />
+            </el-form-item>
+
+            <el-form-item :label="t('tasks.systemPrompt')">
+              <el-input
+                v-model="form.systemPrompt"
+                type="textarea"
+                :rows="3"
+                :placeholder="t('tasks.systemPromptPlaceholder')"
+              />
+              <div class="form-hint">{{ t('tasks.systemPromptHint') }}</div>
+            </el-form-item>
+
+            <h3>{{ t('criteria.title') }}</h3>
+            <CriteriaEditor ref="criteriaEditor" v-model="criteria" />
+            <el-divider />
+            <el-row :gutter="16">
+              <el-col :span="12">
+                <el-form-item :label="t('tasks.temperature')">
+                  <el-input-number
+                    v-model="form.temperature"
+                    :min="0"
+                    :max="2"
+                    :step="0.1"
+                    :precision="1"
+                    style="width: 100%"
+                  />
+                  <div class="form-hint">{{ t('tasks.temperatureHint') }}</div>
+                </el-form-item>
+              </el-col>
+              <el-col :span="12">
+                <el-form-item :label="t('tasks.maxTokens')">
+                  <el-input-number
+                    v-model="form.maxTokens"
+                    :min="1"
+                    :max="128000"
+                    style="width: 100%"
+                  />
+                  <div class="form-hint">{{ t('tasks.maxTokensHint') }}</div>
+                </el-form-item>
+              </el-col>
+            </el-row>
+
+            <el-form-item :label="t('tasks.thinkingBudgetTokens')">
               <el-input-number
-                v-model="form.temperature"
-                :min="0"
-                :max="2"
-                :step="0.1"
-                :precision="1"
+                v-model="form.thinkingBudgetTokens"
+                :min="1024"
+                :placeholder="t('tasks.thinkingBudgetTokensPlaceholder')"
                 style="width: 100%"
               />
-              <div class="form-hint">{{ t('tasks.temperatureHint') }}</div>
+              <div class="form-hint">{{ t('tasks.thinkingBudgetTokensHint') }}</div>
             </el-form-item>
-          </el-col>
-          <el-col :span="12">
-            <el-form-item :label="t('tasks.maxTokens')">
-              <el-input-number
-                v-model="form.maxTokens"
-                :min="1"
-                :max="128000"
-                style="width: 100%"
+
+            <el-form-item :label="t('tasks.reasoningEffort')">
+              <el-select v-model="form.reasoningEffort" style="width: 100%" clearable :placeholder="t('tasks.reasoningEffortPlaceholder')">
+                <el-option label="Low" value="low" />
+                <el-option label="Medium" value="medium" />
+                <el-option label="High" value="high" />
+              </el-select>
+              <div class="form-hint">{{ t('tasks.reasoningEffortHint') }}</div>
+            </el-form-item>
+
+            <el-divider />
+            <h3>{{ t('tasks.agenticMode') }}</h3>
+            <p class="section-desc">{{ t('tasks.agenticModeDesc') }}</p>
+
+            <el-form-item :label="t('tasks.mode')">
+              <el-switch
+                v-model="form.mode"
+                active-value="agentic"
+                inactive-value="simple"
+                :active-text="t('tasks.modeAgentic')"
+                :inactive-text="t('tasks.modeSimple')"
               />
-              <div class="form-hint">{{ t('tasks.maxTokensHint') }}</div>
+              <div class="form-hint">{{ t('tasks.modeHint') }}</div>
             </el-form-item>
-          </el-col>
-        </el-row>
 
-        <el-form-item :label="t('tasks.thinkingBudgetTokens')">
-          <el-input-number
-            v-model="form.thinkingBudgetTokens"
-            :min="1024"
-            :placeholder="t('tasks.thinkingBudgetTokensPlaceholder')"
-            style="width: 100%"
-          />
-          <div class="form-hint">{{ t('tasks.thinkingBudgetTokensHint') }}</div>
-        </el-form-item>
-
-        <el-form-item :label="t('tasks.reasoningEffort')">
-          <el-select v-model="form.reasoningEffort" style="width: 100%" clearable :placeholder="t('tasks.reasoningEffortPlaceholder')">
-            <el-option label="Low" value="low" />
-            <el-option label="Medium" value="medium" />
-            <el-option label="High" value="high" />
-          </el-select>
-          <div class="form-hint">{{ t('tasks.reasoningEffortHint') }}</div>
-        </el-form-item>
-
-        <el-divider />
-        <h3>{{ t('tasks.agenticMode') }}</h3>
-        <p class="section-desc">{{ t('tasks.agenticModeDesc') }}</p>
-
-        <el-form-item :label="t('tasks.mode')">
-          <el-switch
-            v-model="form.mode"
-            active-value="agentic"
-            inactive-value="simple"
-            :active-text="t('tasks.modeAgentic')"
-            :inactive-text="t('tasks.modeSimple')"
-          />
-          <div class="form-hint">{{ t('tasks.modeHint') }}</div>
-        </el-form-item>
-
-        <template v-if="form.mode === 'agentic'">
-          <el-form-item :label="t('tasks.enabledTools')">
-            <el-checkbox-group v-model="form.tools">
-              <el-checkbox value="bash">Bash</el-checkbox>
-              <el-checkbox value="python">Python</el-checkbox>
-              <el-checkbox value="read_file">Read File</el-checkbox>
-              <el-checkbox value="write_file">Write File</el-checkbox>
-              <el-checkbox value="web_request">Web Request</el-checkbox>
-            </el-checkbox-group>
-            <div class="form-hint">{{ t('tasks.toolsHint') }}</div>
-          </el-form-item>
-
-          <el-row :gutter="16">
-            <el-col :span="12">
-              <el-form-item :label="t('tasks.maxIterations')">
-                <el-input-number v-model="form.maxIterations" :min="1" :max="100" style="width: 100%" />
-                <div class="form-hint">{{ t('tasks.maxIterationsHint') }}</div>
+            <template v-if="form.mode === 'agentic'">
+              <el-form-item :label="t('tasks.enabledTools')">
+                <el-checkbox-group v-model="form.tools">
+                  <el-checkbox value="bash">Bash</el-checkbox>
+                  <el-checkbox value="python">Python</el-checkbox>
+                  <el-checkbox value="read_file">Read File</el-checkbox>
+                  <el-checkbox value="write_file">Write File</el-checkbox>
+                  <el-checkbox value="web_request">Web Request</el-checkbox>
+                </el-checkbox-group>
+                <div class="form-hint">{{ t('tasks.toolsHint') }}</div>
               </el-form-item>
-            </el-col>
-            <el-col :span="12">
-              <el-form-item :label="t('tasks.timeout')">
-                <el-input-number v-model="form.agentTimeoutSec" :min="10" :max="3600" style="width: 100%" />
-                <div class="form-hint">{{ t('tasks.timeoutHint') }}</div>
+
+              <el-row :gutter="16">
+                <el-col :span="12">
+                  <el-form-item :label="t('tasks.maxIterations')">
+                    <el-input-number v-model="form.maxIterations" :min="1" :max="100" style="width: 100%" />
+                    <div class="form-hint">{{ t('tasks.maxIterationsHint') }}</div>
+                  </el-form-item>
+                </el-col>
+                <el-col :span="12">
+                  <el-form-item :label="t('tasks.timeout')">
+                    <el-input-number v-model="form.agentTimeoutSec" :min="10" :max="3600" style="width: 100%" />
+                    <div class="form-hint">{{ t('tasks.timeoutHint') }}</div>
+                  </el-form-item>
+                </el-col>
+              </el-row>
+
+              <el-form-item :label="t('tasks.dockerImage')">
+                <el-input v-model="form.dockerImage" :placeholder="t('tasks.dockerImagePlaceholder')" />
+                <div class="form-hint">{{ t('tasks.dockerImageHint') }}</div>
               </el-form-item>
-            </el-col>
-          </el-row>
+            </template>
+          </div>
+        </details>
 
-          <el-form-item :label="t('tasks.dockerImage')">
-            <el-input v-model="form.dockerImage" :placeholder="t('tasks.dockerImagePlaceholder')" />
-            <div class="form-hint">{{ t('tasks.dockerImageHint') }}</div>
-          </el-form-item>
-        </template>
-
-        <el-divider />
-        <h3>{{ t('tasks.modelTargets') }}</h3>
-        <p class="section-desc">{{ t('tasks.modelTargetsDesc') }}</p>
-
-        <p v-if="skippedDraftTargets" class="section-desc" role="status">{{ t('tasks.draftFile.skippedTargets') }}</p>
-        <ModelSelector ref="modelSelector" v-model:targets="targets" />
-
-        <el-divider />
-        <div class="form-actions">
-          <el-button @click="goBack">{{ t('common.cancel') }}</el-button>
-          <el-button
-            type="primary"
-            native-type="submit"
-            :loading="saving"
-            :disabled="criteriaEditor?.invalid || submitBlocked"
-            :aria-describedby="draftAttachmentNames.length ? 'draft-attachment-hint' : undefined"
-          >
-            {{ saving ? t('tasks.creating') : t('tasks.createTask') }}
-          </el-button>
+        <div class="submit-row">
+          <p class="submit-summary" role="status">
+            {{ targets.length ? t('tasks.selectedModelCount', targets.length) : t('tasks.noSelectedModels') }}
+          </p>
+          <div class="form-actions">
+            <el-button @click="goBack">{{ t('common.cancel') }}</el-button>
+            <el-button
+              type="primary"
+              native-type="submit"
+              :loading="saving"
+              :disabled="criteriaEditor?.invalid || submitBlocked"
+              :aria-describedby="draftAttachmentNames.length ? 'draft-attachment-hint' : undefined"
+            >
+              {{ saving ? t('tasks.creating') : t('tasks.createTask') }}
+            </el-button>
+          </div>
         </div>
       </el-form>
     </el-card>
@@ -636,11 +692,11 @@ function removeAttachment(idx: number) {
 .page {
   display: flex;
   flex-direction: column;
-  gap: 20px;
-  max-width: 700px;
+  gap: 12px;
+  max-width: 760px;
 }
 
-.page-header > div {
+.page-header {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -650,8 +706,32 @@ function removeAttachment(idx: number) {
   margin: 0;
 }
 
+.form-card {
+  --el-card-padding: 16px;
+}
+
 .draft-toolbar {
   margin-bottom: 16px;
+}
+
+.draft-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.draft-actions .el-button + .el-button,
+.form-actions .el-button + .el-button {
+  margin-inline-start: 0;
+}
+
+.draft-toolbar p {
+  margin-bottom: 0;
+}
+
+.el-form > .el-form-item {
+  margin-bottom: 12px;
 }
 
 .draft-reminders {
@@ -672,6 +752,15 @@ function removeAttachment(idx: number) {
   font-size: 12px;
   color: var(--text-muted);
   margin-top: 4px;
+  line-height: 1.45;
+}
+
+.field-error {
+  margin: 4px 0 0;
+  width: 100%;
+  color: var(--el-color-danger);
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 .section-desc {
@@ -680,17 +769,93 @@ function removeAttachment(idx: number) {
   margin: 4px 0 12px;
 }
 
+.model-section,
+.submit-row {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  margin-top: 16px;
+}
+
+.model-section h2 {
+  margin: 0 0 8px;
+  font-size: 16px;
+}
+
+.advanced-settings {
+  margin-top: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.advanced-settings summary {
+  padding: 10px 12px;
+  cursor: pointer;
+  color: var(--text-h);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.advanced-hint,
+.advanced-status {
+  font-size: 12px;
+  color: var(--text);
+  font-weight: 400;
+}
+
+.advanced-hint {
+  margin-inline-start: 8px;
+}
+
+.advanced-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin: 4px 0 0 16px;
+}
+
+.advanced-status > span {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--border-light);
+}
+
+.advanced-warning {
+  color: var(--el-color-danger);
+}
+
+.advanced-fields {
+  border-top: 1px solid var(--border);
+  padding: 12px;
+}
+
+.submit-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.submit-summary {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
 .form-actions {
   display: flex;
-  justify-content: flex-end;
   gap: 8px;
+  margin-inline-start: auto;
 }
 
 .upload-row {
   display: flex;
   align-items: center;
-  gap: 12px;
-  margin-bottom: 8px;
+  gap: 8px 12px;
+}
+
+.upload-row .form-hint {
+  margin: 0;
 }
 
 .attachment-list {
@@ -704,10 +869,14 @@ function removeAttachment(idx: number) {
   font-size: 12px;
 }
 
-.attachment-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 8px;
+@media (max-width: 500px) {
+  .form-card {
+    --el-card-padding: 12px;
+  }
+
+  .advanced-hint {
+    display: block;
+    margin: 4px 0 0 16px;
+  }
 }
 </style>

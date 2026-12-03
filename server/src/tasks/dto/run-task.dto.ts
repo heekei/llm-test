@@ -1,5 +1,6 @@
-import { IsObject, Matches, ValidateBy, ValidateNested } from 'class-validator';
+import { IsIn, IsObject, Matches, ValidateBy, ValidateIf, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
+import { REASONING_EFFORTS, type ReasoningEffort } from '../../common/reasoning-effort';
 
 const MAX_RUN_TARGETS = 8;
 export const RUN_TARGET_BATCH_ERROR = `Expected between 1 and ${MAX_RUN_TARGETS} unique run targets`;
@@ -23,6 +24,10 @@ export class RunTargetDto {
 
   @Matches(/\S/)
   modelId: string;
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsIn(REASONING_EFFORTS)
+  reasoningEffort?: ReasoningEffort;
 }
 
 export class RunTaskDto {

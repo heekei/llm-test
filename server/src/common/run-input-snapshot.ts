@@ -13,6 +13,7 @@ import {
   type AttachmentRef,
 } from './attachment-evidence';
 import type { Task } from '@prisma/client';
+import { isReasoningEffort, type ReasoningEffort } from './reasoning-effort';
 
 export type RunInputSnapshot = Pick<
   Task,
@@ -28,6 +29,7 @@ export type RunInputSnapshot = Pick<
   | 'dockerImage'
 > & {
   version: 1;
+  targetReasoningEffort?: ReasoningEffort;
   tools: string[] | null;
   attachmentFiles: AttachmentRef[] | null;
 };
@@ -58,6 +60,7 @@ function snapshot(value: unknown): RunInputSnapshot {
     maxTokens,
     thinkingBudgetTokens,
     reasoningEffort,
+    targetReasoningEffort,
     mode,
     tools,
     maxIterations,
@@ -81,6 +84,8 @@ function snapshot(value: unknown): RunInputSnapshot {
     !nullableInt(thinkingBudgetTokens) ||
     !nullableString(reasoningEffort) ||
     (mode !== 'simple' && mode !== 'agentic') ||
+    (targetReasoningEffort !== undefined &&
+      (mode !== 'simple' || !isReasoningEffort(targetReasoningEffort))) ||
     !nullableInt(maxIterations) ||
     !nullableInt(agentTimeoutSec) ||
     !nullableString(dockerImage) ||
@@ -99,6 +104,7 @@ function snapshot(value: unknown): RunInputSnapshot {
     maxTokens,
     thinkingBudgetTokens,
     reasoningEffort,
+    ...(targetReasoningEffort === undefined ? {} : { targetReasoningEffort }),
     mode,
     tools,
     maxIterations,

@@ -9,7 +9,7 @@
     "build:server": "npm run build -w server",
     "build:web": "npm run build -w web",
     "verify:safari-manual": "npm run prisma:generate && npm run build && node server/scripts/manual-safari.cjs",
-    "check:release": "npm run prisma:generate && npm run build && npm test -w server -- --runInBand && npm run test:e2e -w server -- --runInBand && npm run test:prisma-deploy && npm run test:draft-format -w web && npm run test:e2e -w web && node --test web/tests/manual-safari.node.mjs",
+    "check:release": "npm run prisma:generate && npm run build && node --test server/test/simple-reasoning.node.cjs && npm test -w server -- --runInBand && npm run test:e2e -w server -- --runInBand && npm run test:prisma-deploy && npm run test:draft-format -w web && npm run test:e2e -w web && node --test web/tests/manual-safari.node.mjs",
     "typecheck": "npm run build -w server --if-present && npm run build -w web -- --mode development",
     "prisma:migrate": "npm run prisma:migrate -w server",
     "prisma:deploy": "npm run prisma:deploy -w server",

@@ -4,6 +4,7 @@ const titleBox = (page: Page) => page.getByPlaceholder('Evaluate math reasoning'
 const promptBox = (page: Page) => page.getByPlaceholder('The user prompt to evaluate');
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
 const create = (page: Page) => button(page, 'Create Task');
+const advanced = (page: Page) => page.getByText('Advanced settings', { exact: true });
 const synthetic = {
   format: 'llm-test/task-draft', version: 1,
   title: 'Unfinished draft', description: 'Resume later', systemPrompt: 'Synthetic system prompt',
@@ -86,6 +87,7 @@ test('完全禁用浏览器存储时仍能导出未提交的表单，刷新后�
   await expect(titleBox(page)).toBeVisible();
   await titleBox(page).fill(synthetic.title);
   await promptBox(page).fill(synthetic.prompt);
+  await advanced(page).click();
   await page.getByPlaceholder('Optional system instructions for the model').fill(synthetic.systemPrompt);
   await button(page, 'Add criterion').click();
   await page.getByRole('textbox', { name: 'Criterion 1', exact: true }).fill('Check this later');
@@ -99,6 +101,8 @@ test('完全禁用浏览器存储时仍能导出未提交的表单，刷新后�
   await button(page, 'Restore draft').click();
   await expect(titleBox(page)).toHaveValue(synthetic.title);
   await expect(promptBox(page)).toHaveValue(synthetic.prompt);
+  await expect(page.locator('summary').getByText('1 criterion', { exact: true })).toBeVisible();
+  await advanced(page).click();
   await expect(page.getByRole('textbox', { name: 'Criterion 1', exact: true })).toHaveValue('Check this later');
   await expect(page.getByText('draft-model', { exact: true })).toBeVisible();
   expect(writes).toEqual([]);
@@ -162,6 +166,7 @@ test('导入模型目标只信任本地配置的接收方，跨实例不存在�
 
 test('导入不会继承旧 Agent 配置，附件提醒可以逐项明确移除', async ({ page }) => {
   const writes = await setup(page);
+  await advanced(page).click();
   await page.locator('.el-switch').click();
   await page.getByText('Read File', { exact: true }).click();
   const image = page.getByPlaceholder('agent-sandbox:latest (leave blank for default)');

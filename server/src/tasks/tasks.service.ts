@@ -4,6 +4,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import {
+  from,
   fromEvent,
   lastValueFrom,
   Observable,
@@ -21,6 +22,8 @@ import { parseCriteria } from '../common/parse-json-array';
 import { serializeRunInputSnapshot } from '../common/run-input-snapshot';
 import { parseRunData } from '../common/run-view';
 import { runDurationMs } from '../common/run-duration';
+import type { StreamChatParams } from '../llm/adapters/adapter.interface';
+import { streamSimpleReasoning } from '../llm/adapters/simple-reasoning';
 import { AdapterFactory } from '../llm/factories/adapter.factory';
 import { CreateTaskDto, UpdateTaskDto } from './dto/task.dto';
 import {
@@ -176,13 +179,19 @@ export class TasksService {
           throw new Error(RUN_TARGET_BATCH_ERROR);
         }
         const inputSnapshot = await serializeRunInputSnapshot(task);
-        const rows = targets.map(({ providerId, modelId }) => ({
+        const rows = targets.map(({ providerId, modelId, reasoningEffort }) => ({
           id: randomUUID(),
           taskId,
           providerId,
           modelId,
           ...this.lifecycle.claimFields(),
-          inputSnapshot,
+          inputSnapshot:
+            task.mode === 'simple' && reasoningEffort !== undefined
+              ? JSON.stringify({
+                  ...JSON.parse(inputSnapshot),
+                  targetReasoningEffort: reasoningEffort,
+                })
+              : inputSnapshot,
           status: 'running',
           startedAt: new Date(),
         }));
@@ -275,8 +284,7 @@ export class TasksService {
 
       await this.lifecycle.checkpoint(run.id);
       signal.throwIfAborted();
-      const adapter = this.adapterFactory.get(provider.adapterType);
-      const stream = adapter.streamChat({
+      const params: StreamChatParams = {
         apiBaseUrl: provider.apiBaseUrl,
         apiKey,
         modelId: target.modelId,
@@ -287,7 +295,11 @@ export class TasksService {
         thinkingBudgetTokens: task.thinkingBudgetTokens ?? undefined,
         reasoningEffort: task.reasoningEffort ?? undefined,
         signal,
-      });
+      };
+      const stream =
+        task.mode === 'simple' && target.reasoningEffort !== undefined
+          ? from(streamSimpleReasoning(provider.adapterType, params, target.reasoningEffort))
+          : this.adapterFactory.get(provider.adapterType).streamChat(params);
       await lastValueFrom(
         stream.pipe(
           takeUntil(fromEvent(signal, 'abort')),

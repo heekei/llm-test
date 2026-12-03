@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue';
 import { useI18n } from 'vue-i18n';
-import type { ModelInfo, Provider, RunTarget } from '../../types';
+import type { ModelInfo, Provider, ReasoningEffort, RunTarget } from '../../types';
 import { fetchProviderModels, getAllModels, listProviders } from '../../api/providers';
 import { ElMessage } from 'element-plus';
 
 const props = defineProps<{
   targets: RunTarget[];
+  allowReasoningEffort?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -14,6 +15,7 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n();
+const reasoningLevels = ['low', 'medium', 'high'] as const;
 const maxTargets = 8;
 const atLimit = computed(() => props.targets.length >= maxTargets);
 
@@ -76,7 +78,14 @@ async function fetchSelectedModels() {
   }
 }
 
+function addManualTargetOnEnter(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  addTarget();
+}
+
 function addTarget() {
+  if (atLimit.value) return;
   let providerId = '';
   let providerName = '';
   let modelId = '';
@@ -107,6 +116,12 @@ function addTarget() {
   manualModelId.value = '';
 }
 
+function setReasoningEffort(index: number, value: ReasoningEffort | 'inherit') {
+  emit('update:targets', props.targets.map((target, i) =>
+    i === index ? { ...target, reasoningEffort: value === 'inherit' ? undefined : value } : target,
+  ));
+}
+
 function removeTarget(idx: number) {
   const next = props.targets.slice();
   next.splice(idx, 1);
@@ -129,11 +144,9 @@ onMounted(loadModels);
       </template>
     </el-alert>
 
-    <el-alert
-      v-if="!loadingModels && !allModels.length && !modelError"
-      :title="providers.length ? t('modelSelector.noModelsCached') : t('providers.noProviders')"
-      type="info" :closable="false" show-icon
-    />
+    <p v-if="!loadingModels && !allModels.length && !modelError" class="model-empty" role="status">
+      {{ providers.length ? t('modelSelector.noModelsCached') : t('providers.noProviders') }}
+    </p>
     <div v-if="!loadingModels && (!providers.length || inputMode === 'manual')" class="add-row">
       <router-link :to="{ name: 'provider-new' }" target="_blank" rel="noopener">{{ t('modelSelector.addProviderTab') }}</router-link>
       <el-button size="small" @click="loadModels">{{ t('modelSelector.refreshList') }}</el-button>
@@ -188,6 +201,7 @@ onMounted(loadModels);
       <div class="add-row">
         <el-input
           v-model="manualModelId"
+          @keydown.enter="addManualTargetOnEnter"
           :placeholder="t('modelSelector.modelIdPlaceholder')"
           :disabled="!manualProviderId"
           style="flex: 1"
@@ -203,18 +217,28 @@ onMounted(loadModels);
     <div v-if="targets.length > 0" class="targets">
       <label>{{ t('modelSelector.selectedTargets') }} ({{ targets.length }})</label>
       <p v-if="atLimit" role="status">{{ t('modelSelector.targetLimit', { max: maxTargets }) }}</p>
+      <p v-if="allowReasoningEffort" class="reasoning-hint">{{ t('modelSelector.reasoningHint') }}</p>
       <div class="chips">
-        <el-tag
-          v-for="(t, i) in targets"
-          :key="`${t.providerId}-${t.modelId}`"
-          closable
-          class="chip-tag"
-          @close="removeTarget(i)"
-        >
-          <span class="chip-provider">{{ t.providerName }}</span>
-          <span class="chip-sep">/</span>
-          <span class="chip-model">{{ t.modelId }}</span>
-        </el-tag>
+        <div v-for="(target, i) in targets" :key="`${target.providerId}-${target.modelId}`" class="target-chip">
+          <el-tag closable class="chip-tag" @close="removeTarget(i)">
+            <span class="chip-provider">{{ target.providerName }}</span>
+            <span class="chip-sep">/</span>
+            <span class="chip-model">{{ target.modelId }}</span>
+          </el-tag>
+          <div v-if="allowReasoningEffort" class="reasoning-setting">
+            <span aria-hidden="true">{{ t('modelSelector.reasoningLabel') }}</span>
+            <el-select
+              :model-value="target.reasoningEffort ?? 'inherit'"
+              :aria-label="t('modelSelector.reasoningFor', { target: `${target.providerName} / ${target.modelId}` })"
+              class="reasoning-select"
+              size="small"
+              @update:model-value="setReasoningEffort(i, $event)"
+            >
+              <el-option value="inherit" :label="t('modelSelector.reasoningInherit')" />
+              <el-option v-for="level in reasoningLevels" :key="level" :value="level" :label="t(`modelSelector.reasoningLevels.${level}`)" />
+            </el-select>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -224,19 +248,29 @@ onMounted(loadModels);
 .model-selector {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
+}
+
+.model-empty {
+  color: var(--text);
+  font-size: 13px;
 }
 
 .add-row {
   display: flex;
-  gap: 12px;
+  gap: 8px;
   align-items: center;
+}
+
+.add-row > .el-input,
+.add-row > .el-select {
+  min-width: 0;
 }
 
 .manual-input {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
 }
 
 .loading-banner {
@@ -266,10 +300,35 @@ onMounted(loadModels);
   margin-bottom: 6px;
 }
 
-.chips {
+.chips,
+.target-chip {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.target-chip {
+  width: 100%;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.reasoning-setting {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.reasoning-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin: 0 0 8px;
+}
+
+.reasoning-select {
+  width: 145px;
 }
 
 .chip-tag {

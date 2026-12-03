@@ -98,6 +98,7 @@ export interface RunInputSnapshot {
   maxTokens: number;
   thinkingBudgetTokens: number | null;
   reasoningEffort: string | null;
+  targetReasoningEffort?: ReasoningEffort;
   mode: string;
   tools: string[] | null;
   maxIterations: number | null;
@@ -134,10 +135,13 @@ export interface TaskRun {
   provider?: { id: string; name: string; adapterType?: string };
 }
 
+export type ReasoningEffort = 'low' | 'medium' | 'high';
+
 export interface RunTarget {
   providerId: string;
   providerName: string;
   modelId: string;
+  reasoningEffort?: ReasoningEffort;
 }
 
 export interface CreateProviderInput {

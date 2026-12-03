@@ -25,6 +25,11 @@ it('只有数据库 NULL 表示旧运行未保存输入', () => {
   expect(parseRunInputSnapshot(JSON.stringify(snapshot))).toEqual(snapshot);
 });
 
+it('保留普通运行显式选定的目标档位，且不覆盖旧的任务配置', () => {
+  const input = { ...snapshot, reasoningEffort: 'high', targetReasoningEffort: 'low' };
+  expect(parseRunInputSnapshot(JSON.stringify(input))).toEqual(input);
+});
+
 it.each([
   '{',
   'null',
@@ -35,6 +40,8 @@ it.each([
     { tools: [42] },
     { attachmentFiles: [{}] },
     { temperature: '0.7' },
+    { targetReasoningEffort: 'max' },
+    { mode: 'agentic', targetReasoningEffort: 'high' },
   ].map((patch) => JSON.stringify({ ...snapshot, ...patch })),
 ])('损坏或未知版本不能作为有效运行配置：%s', (raw) => {
   expect(() => parseRunInputSnapshot(raw)).toThrow();

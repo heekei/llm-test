@@ -14,9 +14,11 @@ test('模板清单可调整；保存后在详情页修改或取消，不影响�
   });
   await page.goto('/tasks/new');
   await page.getByRole('button', { name: /From Template/ }).click();
-  await page.getByRole('heading', { name: 'Agent：数据分析报告' }).click();
+  await page.getByRole('button', { name: 'Agent：数据分析报告' }).click();
   await page.getByRole('button', { name: /From Template/ }).click();
-  await page.getByRole('heading', { name: '算法实现：二分查找' }).click();
+  await page.getByRole('button', { name: '算法实现：二分查找' }).click();
+  await page.getByRole('button', { name: 'Apply template', exact: true }).click();
+  await page.getByText('Advanced settings', { exact: true }).click();
   const first = page.getByRole('textbox', { name: 'Criterion 1', exact: true });
   await expect(first).toHaveValue(/-1/);
   await first.fill('Returns -1 on empty input');

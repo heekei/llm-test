@@ -8,12 +8,16 @@ const { t } = useI18n();
 const configuration = computed<[string, string | number | null][]>(() => {
   const input = props.snapshot;
   if (!input) return [];
+  const effort = input.targetReasoningEffort;
+  const notSent = t('runInput.notSent');
   return [
     [t('tasks.mode'), input.mode],
-    [t('tasks.temperature'), input.temperature],
+    [t('tasks.temperature'), effort ? notSent : input.temperature],
     [t('tasks.maxTokens'), input.maxTokens],
-    [t('runInput.thinkingBudget'), input.thinkingBudgetTokens],
-    [t('runInput.reasoningEffort'), input.reasoningEffort],
+    [t('runInput.thinkingBudget'), effort ? notSent : input.thinkingBudgetTokens],
+    effort
+      ? [t('runInput.targetReasoningEffort'), t(`modelSelector.reasoningLevels.${effort}`)]
+      : [t('runInput.reasoningEffort'), input.reasoningEffort],
     [t('tasks.enabledTools'), input.tools?.join(', ') || null],
     [t('tasks.maxIterations'), input.maxIterations],
     [t('tasks.timeout'), input.agentTimeoutSec],
