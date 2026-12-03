@@ -1,8 +1,11 @@
 import { Injectable, Logger } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { Subject } from 'rxjs';
-import { PrismaService } from '../prisma/prisma.service';
 import { AdapterFactory } from '../llm/factories/adapter.factory';
-import { DockerService } from './docker.service';
+import { DockerService, SandboxCleanupError } from './docker.service';
+import { runDurationMs } from '../common/run-duration';
+import { parseRunInputSnapshot } from '../common/run-input-snapshot';
+import { stageRunAttachments } from '../common/attachment-evidence';
 import { ToolRegistryService } from './tools/tool-registry.service';
 import {
   ContentBlockToolUse,
@@ -49,13 +52,10 @@ interface SseEvent {
 
 @Injectable()
 export class AgentService {
-  private readonly logger = new Logger(AgentService.name);
-
   constructor(
     private readonly adapterFactory: AdapterFactory,
     private readonly dockerService: DockerService,
     private readonly toolRegistry: ToolRegistryService,
-    private readonly prisma: PrismaService,
   ) {}
 
   async runAgent(
@@ -65,8 +65,12 @@ export class AgentService {
     provider: any,
     apiKey: string,
     out: Subject<SseEvent>,
+    signal: AbortSignal,
+    finish: (
+      data: Prisma.TaskRunUpdateManyMutationInput,
+    ) => Promise<{ status: string; error?: string | null } | null>,
+    checkpoint: () => Promise<void>,
   ): Promise<void> {
-    const startTime = Date.now();
     const maxIterations = task.maxIterations || 20;
     const timeoutSec = task.agentTimeoutSec || 300;
     const trace: AgentTraceStep[] = [];
@@ -75,9 +79,26 @@ export class AgentService {
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
     let containerId: string | null = null;
-    let workspaceDir = '';
+    let cleanup: Promise<void> | undefined;
+    let failure: string | undefined;
+    let completedAt: Date;
+    const destroySandbox = () => {
+      if (containerId) {
+        cleanup ??= this.dockerService.destroyContainer(containerId, run.id);
+      }
+      return cleanup;
+    };
+    const onAbort = () => {
+      // finally 会等待原始清理 Promise 并传播错误。
+      void destroySandbox()?.catch(() => undefined);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
 
     try {
+      signal.throwIfAborted();
+      if (!this.dockerService.isAvailable()) {
+        throw new Error('Docker 沙箱不可用，未执行 Agent 任务');
+      }
       // Parse enabled tools
       const toolIds: string[] = task.tools
         ? this.safeParseJson(task.tools) || []
@@ -87,24 +108,27 @@ export class AgentService {
       );
 
       // Create workspace directory on host
-      workspaceDir = path.join(os.tmpdir(), `agent-workspace-${run.id}`);
+      const workspaceDir = path.join(os.tmpdir(), `agent-workspace-${run.id}`);
       await fs.mkdir(workspaceDir, { recursive: true });
+      signal.throwIfAborted();
 
-      // Create Docker sandbox (if Docker is available)
-      if (this.dockerService.isAvailable()) {
-        containerId = await this.dockerService.createContainer(
-          task.dockerImage || undefined,
-          workspaceDir,
-          timeoutSec,
-        );
-        Logger.log(
-          `Agent sandbox created: ${containerId.slice(0, 12)} for run ${run.id}`,
-        );
-      }
+      containerId = await this.dockerService.createContainer(
+        task.dockerImage || undefined,
+        workspaceDir,
+        timeoutSec,
+        { id: run.id, checkpoint },
+        signal,
+      );
+      signal.throwIfAborted();
+      Logger.log(
+        `Agent sandbox created: ${containerId.slice(0, 12)} for run ${run.id}`,
+      );
 
-      // Copy uploaded attachment files into the workspace so the agent can
-      // read them with file tools.
-      const copyResult = await this.copyAttachments(task, workspaceDir);
+      const copyResult = await stageRunAttachments(
+        parseRunInputSnapshot(run.inputSnapshot)?.attachmentFiles ?? [],
+        workspaceDir,
+        signal,
+      );
 
       // Build the user message. If attachments were copied, tell the model
       // what files are available in the workspace and how to read them.
@@ -133,6 +157,8 @@ export class AgentService {
       // --- ReAct loop ---
       let stopped = false;
       for (let iter = 0; iter < maxIterations && !stopped; iter++) {
+        await checkpoint();
+        signal.throwIfAborted();
         // Emit iteration event
         out.next({
           data: JSON.stringify({
@@ -143,8 +169,10 @@ export class AgentService {
         });
 
         // Call LLM
+        signal.throwIfAborted();
         const adapter = this.adapterFactory.get(provider.adapterType);
         const response = await adapter.agentTurn({
+          signal,
           apiBaseUrl: provider.apiBaseUrl,
           apiKey,
           modelId: target.modelId,
@@ -156,6 +184,7 @@ export class AgentService {
           thinkingBudgetTokens: task.thinkingBudgetTokens ?? undefined,
           reasoningEffort: task.reasoningEffort ?? undefined,
         });
+        signal.throwIfAborted();
 
         const blocks = response.content;
         if (response.usage) {
@@ -169,6 +198,7 @@ export class AgentService {
         // Process blocks in order to preserve timing
         const toolUses: ContentBlockToolUse[] = [];
         for (const block of blocks) {
+          signal.throwIfAborted();
           if (block.type === 'text') {
             accumulatedText += block.text;
             out.next({
@@ -213,6 +243,8 @@ export class AgentService {
         // Execute tools sequentially
         const toolResults: ContentBlockToolResult[] = [];
         for (const tu of toolUses) {
+          await checkpoint();
+          signal.throwIfAborted();
           // Emit tool_call SSE
           out.next({
             data: JSON.stringify({
@@ -224,9 +256,11 @@ export class AgentService {
             }),
           });
 
+          signal.throwIfAborted();
           const t0 = Date.now();
           let result: { stdout: string; stderr: string; exitCode: number };
           let isError = false;
+          let checkpointFailed = false;
 
           try {
             const handler = this.toolRegistry.getHandler(tu.name);
@@ -235,22 +269,30 @@ export class AgentService {
               '/workspace',
             );
 
-            if (containerId) {
-              result = await this.dockerService.execInContainer(
-                containerId,
-                cmd,
-                '/workspace',
-              );
-            } else {
-              // Docker not available — run locally via bash (for development only)
-              result = await this.execLocal(cmd, workspaceDir);
-            }
+            result = await this.dockerService.execInContainer(
+              containerId,
+              cmd,
+              '/workspace',
+              async () => {
+                try {
+                  await checkpoint();
+                } catch (error) {
+                  checkpointFailed = true;
+                  throw error;
+                }
+              },
+              undefined,
+              signal,
+            );
 
             isError = result.exitCode !== 0;
           } catch (err: any) {
+            // 生命周期检查失败应结束运行，而不是作为工具结果交给模型。
+            if (checkpointFailed) throw err;
             result = { stdout: '', stderr: err.message, exitCode: -1 };
             isError = true;
           }
+          signal.throwIfAborted();
 
           // Combine stdout + stderr for the complete tool result, sanitize control chars
           const combined = [result.stdout, result.stderr]
@@ -297,73 +339,58 @@ export class AgentService {
         messages.push({ role: 'user', content: toolResults });
       }
 
-      // --- Persist ---
-      const completedAt = new Date();
-      const totalMs = Date.now() - startTime;
-
-      const stats = {
-        iterations: trace.length > 0 ? trace[trace.length - 1].iteration : 0,
-        toolCalls: trace.filter((t: AgentTraceStep) => t.kind === 'tool_call')
-          .length,
-      };
-
-      await this.prisma.taskRun.update({
-        where: { id: run.id },
-        data: {
-          status: 'completed',
-          output: accumulatedText,
-          thinkingOutput: accumulatedThinking || null,
-          tokensIn: totalInputTokens,
-          tokensOut: totalOutputTokens,
-          agentTrace: JSON.stringify(trace),
-          agentStats: JSON.stringify(stats),
-          sandboxId: containerId,
-          completedAt,
-          latencyMs: totalMs,
-        },
-      });
-
-      out.next({
-        data: JSON.stringify({
-          type: 'complete',
-          runId: run.id,
-          output: accumulatedText,
-          thinkingOutput: accumulatedThinking || null,
-          latencyMs: totalMs,
-          totalMs,
-        }),
-      });
-    } catch (err: any) {
-      Logger.error(`Agent run error for run ${run.id}:`, err);
-      await this.prisma.taskRun.update({
-        where: { id: run.id },
-        data: {
-          status: 'error',
-          error: err.message,
-          output: accumulatedText || null,
-          agentTrace: JSON.stringify(trace),
-          sandboxId: containerId,
-          completedAt: new Date(),
-        },
-      });
-      out.next({
-        data: JSON.stringify({
-          type: 'error',
-          runId: run.id,
-          error: err.message,
-        }),
-      });
+      signal.throwIfAborted();
+    } catch (err: unknown) {
+      if (err instanceof SandboxCleanupError) throw err;
+      failure = err instanceof Error ? err.message : String(err);
+      if (!signal.aborted)
+        Logger.error(`Agent run error for run ${run.id}:`, err);
     } finally {
-      // Clean up Docker container
-      if (containerId) {
-        await this.dockerService.destroyContainer(containerId).catch((err) => {
-          Logger.warn(
-            `Failed to destroy container ${containerId?.slice(0, 12)}: ${err}`,
-          );
-        });
-      }
-      // Clean up workspace directory (keep for now — could be useful for debugging)
+      completedAt = new Date();
+      signal.removeEventListener('abort', onAbort);
+      await destroySandbox();
     }
+
+    const totalMs = runDurationMs(run.startedAt, completedAt);
+    const stats = {
+      iterations: trace.at(-1)?.iteration ?? 0,
+      toolCalls: trace.filter((step) => step.kind === 'tool_call').length,
+    };
+    const thinkingOutput = accumulatedThinking || null;
+    const outcome = await finish({
+      status: failure === undefined ? 'completed' : 'error',
+      error: failure ?? null,
+      output: failure === undefined ? accumulatedText : accumulatedText || null,
+      thinkingOutput,
+      tokensIn: totalInputTokens,
+      tokensOut: totalOutputTokens,
+      agentTrace: JSON.stringify(trace),
+      agentStats: JSON.stringify(stats),
+      sandboxId: containerId,
+      completedAt,
+      latencyMs: totalMs,
+    });
+    if (!outcome) throw new Error('无法确认运行终态');
+
+    const error = outcome.error ?? undefined;
+    const event =
+      outcome.status === 'completed'
+        ? {
+            type: 'complete',
+            output: accumulatedText,
+            thinkingOutput,
+            latencyMs: totalMs,
+            totalMs,
+          }
+        : outcome.status === 'cancelled' || outcome.status === 'interrupted'
+          ? {
+              type: outcome.status,
+              error,
+              output: accumulatedText,
+              thinkingOutput,
+            }
+          : { type: outcome.status, error };
+    out.next({ data: JSON.stringify({ runId: run.id, ...event }) });
   }
 
   private safeParseJson(str: string): any {
@@ -372,79 +399,5 @@ export class AgentService {
     } catch {
       return null;
     }
-  }
-
-  /**
-   * Copy uploaded attachment files from server/uploads/ into the
-   * sandbox workspace directory. Parses task.attachmentFiles (JSON array)
-   * to find the stored paths and copies each file to workspaceDir.
-   */
-  private async copyAttachments(
-    task: any,
-    workspaceDir: string,
-  ): Promise<string[] | null> {
-    if (!task.attachmentFiles) return null;
-
-    let attachments: {
-      filename: string;
-      originalName: string;
-      mimeType: string;
-    }[];
-    try {
-      attachments =
-        typeof task.attachmentFiles === 'string'
-          ? JSON.parse(task.attachmentFiles)
-          : task.attachmentFiles;
-    } catch {
-      return null;
-    }
-
-    if (!Array.isArray(attachments) || attachments.length === 0) return null;
-
-    const uploadsDir = path.join(process.cwd(), 'uploads');
-    const names: string[] = [];
-
-    for (const att of attachments) {
-      const srcPath = path.join(uploadsDir, att.filename);
-      try {
-        await fs.access(srcPath);
-        await fs.copyFile(srcPath, path.join(workspaceDir, att.originalName));
-        names.push(att.originalName);
-      } catch (err) {
-        Logger.warn(
-          `Cannot copy attachment ${att.originalName} (${att.filename}) to workspace: ${err}`,
-        );
-      }
-    }
-
-    if (names.length > 0) {
-      Logger.log(
-        `Copied ${names.length} attachment(s) to workspace: ${names.join(', ')}`,
-      );
-    }
-    return names.length > 0 ? names : null;
-  }
-
-  /**
-   * Execute a command locally (fallback when Docker is not available).
-   */
-  private async execLocal(
-    cmd: string,
-    workspaceDir: string,
-  ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-    const { exec } = await import('child_process');
-    return new Promise((resolve) => {
-      exec(
-        cmd,
-        { cwd: workspaceDir, timeout: 30000, maxBuffer: 10 * 1024 * 1024 },
-        (error: any, stdout: string, stderr: string) => {
-          resolve({
-            exitCode: error?.code || 0,
-            stdout: stdout || '',
-            stderr: stderr || '',
-          });
-        },
-      );
-    });
   }
 }

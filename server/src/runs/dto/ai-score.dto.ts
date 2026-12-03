@@ -1,4 +1,4 @@
-import { IsString } from 'class-validator';
+import { IsBoolean, IsOptional, IsString } from 'class-validator';
 
 export class AiScoreRequestDto {
   @IsString()
@@ -6,4 +6,12 @@ export class AiScoreRequestDto {
 
   @IsString()
   judgeModelId: string;
+
+  @IsOptional()
+  @IsBoolean()
+  includeAttachmentContents?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  includeNativeFiles?: boolean;
 }

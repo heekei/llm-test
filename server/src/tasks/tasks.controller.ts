@@ -19,38 +19,14 @@ import type { Response } from 'express';
 import { TasksService } from './tasks.service';
 import { CreateTaskDto, UpdateTaskDto } from './dto/task.dto';
 import { RunTaskDto } from './dto/run-task.dto';
+import { ATTACHMENT_NAME } from '../common/attachment-name';
+import {
+  MAX_UPLOAD_BYTES,
+  TEXT_EXTENSIONS,
+} from '../common/attachment-evidence';
 
-const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5MB
 const ALLOWED_EXTENSIONS = new Set([
-  '.txt',
-  '.md',
-  '.csv',
-  '.json',
-  '.js',
-  '.ts',
-  '.jsx',
-  '.tsx',
-  '.py',
-  '.java',
-  '.c',
-  '.cpp',
-  '.h',
-  '.rs',
-  '.go',
-  '.rb',
-  '.php',
-  '.html',
-  '.css',
-  '.xml',
-  '.yaml',
-  '.yml',
-  '.toml',
-  '.ini',
-  '.cfg',
-  '.log',
-  '.sql',
-  '.sh',
-  '.bat',
+  ...TEXT_EXTENSIONS,
   '.pdf',
   '.png',
   '.jpg',
@@ -98,14 +74,20 @@ export class TasksController {
   @Post('upload-attachment')
   @UseInterceptors(
     FileInterceptor('file', {
+      defParamCharset: 'utf8',
+      // 校验必须看到原始路径分隔符，而不是 Multer 截出的文件名。
+      preservePath: true,
       storage: diskStorage({
         destination: join(process.cwd(), 'uploads'),
         filename: (_req, file, cb) => {
           cb(null, slugFilename(file.originalname));
         },
       }),
-      limits: { fileSize: MAX_FILE_SIZE },
+      limits: { fileSize: MAX_UPLOAD_BYTES },
       fileFilter: (_req, file, cb) => {
+        if (!ATTACHMENT_NAME.test(file.originalname)) {
+          return cb(new BadRequestException('附件文件名无效，请先重命名'), false);
+        }
         const ext = extname(file.originalname).toLowerCase();
         if (!ALLOWED_EXTENSIONS.has(ext)) {
           return cb(

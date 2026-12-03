@@ -81,7 +81,7 @@ Results stored as JSON array — supports multiple judges per run.
 
 ### Encryption
 
-API keys are AES-256-CBC encrypted at rest via `EncryptionService`. Decryption happens only at runtime when making API calls.
+API keys are AES-256-GCM encrypted at rest via `EncryptionService`. Decryption happens only at runtime when making API calls.
 
 ### Agentic Mode
 
@@ -89,7 +89,7 @@ When `mode: "agentic"`, the task runs through a ReAct loop:
 
 1. Send conversation + tool definitions to LLM
 2. Parse text and tool_use blocks from response
-3. Execute tool calls in Docker sandbox (or local fallback)
+3. Execute tools only inside the Docker sandbox. If the sandbox is unavailable, fail the run rather than executing on the host.
 4. Feed tool results back as user message
 5. Repeat until no more tool calls or max iterations reached
 

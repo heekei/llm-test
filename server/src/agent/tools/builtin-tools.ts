@@ -40,6 +40,14 @@ export const pythonTool: ToolHandler = {
   },
 };
 
+function workspaceFilePath(filePath: string, workspaceDir: string): string {
+  if (filePath.split('/').includes('..')) {
+    throw new Error('Parent directory (..) components are not allowed');
+  }
+  const relativePath = filePath.replace(/^\/+/, '').replace(/^workspace\//, '');
+  return `${workspaceDir}/${relativePath}`;
+}
+
 export const readFileTool: ToolHandler = {
   definition: {
     name: 'read_file',
@@ -58,12 +66,7 @@ export const readFileTool: ToolHandler = {
   },
   toCommand(input: Record<string, unknown>, workspaceDir: string): string {
     const filePath = (input.path as string) || '';
-    // Sanitize: prevent path traversal, strip workspace prefix if already present
-    const safe = filePath
-      .replace(/\.\./g, '')
-      .replace(/^\/+/, '')
-      .replace(/^workspace\//, '');
-    const fullPath = `${workspaceDir}/${safe}`;
+    const fullPath = workspaceFilePath(filePath, workspaceDir);
     return `cat '${bashEscape(fullPath)}' 2>&1`;
   },
 };
@@ -91,11 +94,7 @@ export const writeFileTool: ToolHandler = {
   toCommand(input: Record<string, unknown>, workspaceDir: string): string {
     const filePath = (input.path as string) || '';
     const content = (input.content as string) || '';
-    const safe = filePath
-      .replace(/\.\./g, '')
-      .replace(/^\/+/, '')
-      .replace(/^workspace\//, '');
-    const fullPath = `${workspaceDir}/${safe}`;
+    const fullPath = workspaceFilePath(filePath, workspaceDir);
     // Ensure parent directory exists, then write
     return `mkdir -p '${bashEscape(fullPath.replace(/\/[^/]+$/, ''))}' 2>/dev/null; cat > '${bashEscape(fullPath)}' << 'LLMTEST_EOF'\n${content}\nLLMTEST_EOF`;
   },

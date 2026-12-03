@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { marked } from 'marked';
-import type { AgentTraceStep } from '../../types';
+import { renderAnswer } from '../../utils/renderAnswer';
+import type { AgentTraceStep, TaskRun } from '../../types';
 import AgentTrace from './AgentTrace.vue';
 
 const props = defineProps<{
@@ -11,8 +11,8 @@ const props = defineProps<{
   providerName: string;
   content: string;
   thinkingContent: string;
-  status: 'pending' | 'running' | 'completed' | 'error';
-  latencyMs?: number | null;
+  status: TaskRun['status'];
+  totalMs?: number | null;
   error?: string | null;
   agentTrace?: AgentTraceStep[];
   currentIteration?: number;
@@ -36,12 +36,12 @@ const renderedMarkdown = computed(() => {
   if (!props.content) {
     return `<p class="placeholder">${t('streaming.noOutput')}</p>`;
   }
-  return marked(props.content) as string;
+  return renderAnswer(props.content);
 });
 
 const thinkingHtml = computed(() => {
   if (!props.thinkingContent) return '';
-  return marked(props.thinkingContent) as string;
+  return renderAnswer(props.thinkingContent);
 });
 
 const statusTagType = computed(() => {
@@ -49,23 +49,19 @@ const statusTagType = computed(() => {
     case 'completed': return 'success';
     case 'error': return 'danger';
     case 'running': return 'primary';
+    case 'cancelled': return 'info';
     default: return 'warning';
   }
 });
 
 const statusLabel = computed(() => {
-  return t(`streaming.${props.status}`);
+  return t(`status.${props.status}`);
 });
 
 const latencyLabel = computed(() => {
-  if (props.latencyMs == null) return '';
-  if (props.latencyMs < 1000) return `${props.latencyMs}ms`;
-  return `${(props.latencyMs / 1000).toFixed(1)}s`;
-});
-
-marked.setOptions({
-  breaks: true,
-  gfm: true,
+  if (props.totalMs == null) return '';
+  if (props.totalMs < 1000) return `${props.totalMs}ms`;
+  return `${(props.totalMs / 1000).toFixed(1)}s`;
 });
 </script>
 
@@ -79,8 +75,9 @@ marked.setOptions({
           <span class="model">{{ modelId }}</span>
         </div>
         <div class="panel-meta">
-          <el-tag :type="statusTagType" size="small">{{ statusLabel }}</el-tag>
-          <span v-if="latencyLabel" class="latency">{{ latencyLabel }}</span>
+          <el-tag :type="statusTagType" size="small" role="status">{{ statusLabel }}</el-tag>
+          <span v-if="latencyLabel" class="latency">{{ t('compare.duration') }} · {{ latencyLabel }}</span>
+          <slot name="actions" />
         </div>
       </div>
 
@@ -143,8 +140,10 @@ marked.setOptions({
 
 .panel-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 12px 16px;
   background: var(--border-light);
   border-bottom: 1px solid var(--border);

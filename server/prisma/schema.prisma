@@ -49,6 +49,7 @@ model Task {
   attachmentFiles       String?  // JSON array of { filename, originalName, mimeType }
 
   defaultTargets       String?  // JSON array of { providerId, providerName, modelId }
+  criteria             String?
   createdAt            DateTime @default(now())
   updatedAt            DateTime @updatedAt
 
@@ -60,9 +61,12 @@ model TaskRun {
   taskId         String
   providerId     String?
   modelId        String
-  status         String    @default("pending") // pending | running | completed | error
+  status         String    @default("pending") // pending | running | cancelling | cancelled | completed | error | interrupted
+  executionOwner String?
+  leaseExpiresAt DateTime?
   output         String?
   thinkingOutput String?   // Thinking/reasoning chain text (Claude thinking, DeepSeek R1 reasoning)
+  inputSnapshot  String?   // 运行创建时的任务请求配置；旧记录不可回填
   error          String?
   latencyMs      Int?
   tokensIn       Int?
@@ -78,9 +82,34 @@ model TaskRun {
   completedAt    DateTime?
   createdAt      DateTime  @default(now())
 
-  task     Task      @relation(fields: [taskId], references: [id], onDelete: Cascade)
-  provider Provider? @relation(fields: [providerId], references: [id], onDelete: SetNull)
+  task          Task          @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  provider      Provider?     @relation(fields: [providerId], references: [id], onDelete: SetNull)
+  blindReviewsA BlindReview[] @relation("BlindReviewRunA")
+  blindReviewsB BlindReview[] @relation("BlindReviewRunB")
 
   @@index([taskId])
   @@index([providerId])
+  @@index([status, leaseExpiresAt])
+}
+
+// TaskRun 删除后，仍需保留凭据以识别迟到的 Docker 创建结果。
+model SandboxReservation {
+  runId String @id
+  name  String @unique
+}
+
+model BlindReview {
+  id        String   @id @default(uuid())
+  runAId    String
+  runBId    String
+  verdict   String
+  reason    String
+  assessment String?
+  createdAt DateTime @default(now())
+
+  runA TaskRun @relation("BlindReviewRunA", fields: [runAId], references: [id], onDelete: Cascade)
+  runB TaskRun @relation("BlindReviewRunB", fields: [runBId], references: [id], onDelete: Cascade)
+
+  @@index([runAId])
+  @@index([runBId])
 }

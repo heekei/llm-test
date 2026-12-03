@@ -1,12 +1,15 @@
 <script setup lang="ts">
-import { onMounted, ref, computed } from 'vue';
+import { ref, computed, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { ArrowLeft } from '@element-plus/icons-vue';
-import type { TaskRun } from '../types';
-import { compareRuns } from '../api/runs';
-import { marked } from 'marked';
+import type { TaskCriterion, TaskRun } from '../types';
+import { compareRuns, type BlindReview } from '../api/runs';
+import BlindReviewPanel from '../components/runs/BlindReview.vue';
+import { renderAnswer } from '../utils/renderAnswer';
 import AiScorePanel from '../components/runs/AiScorePanel.vue';
+import BlindReviewPrompts from '../components/runs/BlindReviewPrompts.vue';
+import RunInput from '../components/runs/RunInput.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -14,7 +17,7 @@ const { t } = useI18n();
 const taskId = computed(() => (route.params.taskId as string) || '');
 
 const taskTitle = ref('');
-const taskPrompt = ref('');
+const taskCriteria = ref<TaskCriterion[]>([]);
 const runs = ref<TaskRun[]>([]);
 const loading = ref(false);
 const error = ref('');
@@ -25,9 +28,13 @@ const averageScore = computed(() => {
   return scored.reduce((sum, r) => sum + (r.score ?? 0), 0) / scored.length;
 });
 
+function stoppedEarly(status: TaskRun['status']) {
+  return status === 'error' || status === 'cancelled' || status === 'interrupted';
+}
+
 function renderMarkdown(content: string | null | undefined): string {
-  if (!content) return `<p class="placeholder">${t('compare.noOutput')}</p>`;
-  return marked(content) as string;
+  if (!content?.trim()) return `<p class="placeholder">${t('compare.noOutput')}</p>`;
+  return renderAnswer(content);
 }
 
 function formatLatency(ms: number | null | undefined) {
@@ -45,36 +52,60 @@ function formatDate(s: string | null | undefined) {
   }
 }
 
-async function loadData() {
-  if (!taskId.value) return;
+const reviews = ref<BlindReview[]>([]);
+const blind = computed(() => route.query.mode === 'blind');
+const historyOnly = computed(() => route.query.mode === 'reviews');
+const ballot = ref<InstanceType<typeof BlindReviewPanel> | null>(null);
+const byId = computed(() => new Map(runs.value.map(r => [r.id, r])));
+const labels = computed(() => new Map(runs.value.map(r => [r.id,
+  `${r.provider?.name ?? t('common.unknown')} / ${r.modelId} · ${formatDate(r.createdAt)} · #${r.id.slice(0, 8)}`,
+])));
+
+function setBlind(enabled: boolean) {
+  const query = { ...route.query };
+  if (enabled) query.mode = 'blind';
+  else delete query.mode;
+  void router.replace({ query });
+}
+
+function reveal(review: BlindReview) {
+  reviews.value = [review, ...reviews.value.filter(r => r.id !== review.id)];
+  void router.replace({ query: { ...route.query, mode: 'reviews' } });
+}
+
+let loadVersion = 0;
+async function loadData(id: string) {
+  const version = ++loadVersion;
+  if (!id) return;
   loading.value = true;
   error.value = '';
   try {
-    const result = await compareRuns(taskId.value);
+    const result = await compareRuns(id);
+    if (version !== loadVersion) return;
     taskTitle.value = result.task?.title || '';
-    taskPrompt.value = result.task?.prompt || '';
+    taskCriteria.value = result.task?.criteria ?? [];
     runs.value = result.runs || [];
+    reviews.value = result.blindReviews || [];
   } catch (err) {
-    error.value = err instanceof Error ? err.message : 'Failed to load comparison';
+    if (version === loadVersion) error.value = err instanceof Error ? err.message : 'Failed to load comparison';
   } finally {
-    loading.value = false;
+    if (version === loadVersion) loading.value = false;
   }
 }
 
-onMounted(loadData);
-
-marked.setOptions({
-  breaks: true,
-  gfm: true,
-});
+watch(taskId, loadData, { immediate: true });
 </script>
 
 <template>
   <div class="page">
     <div class="page-header">
       <div>
-        <el-button :icon="ArrowLeft" @click="router.back()" text>{{ t('common.back') }}</el-button>
-        <h1>{{ t('compare.title') }}</h1>
+        <el-button :icon="ArrowLeft" :disabled="ballot?.saving" @click="router.back()" text>{{ t('common.back') }}</el-button>
+        <h1>{{ blind ? t('blind.title') : historyOnly ? t('blind.history') : t('compare.title') }}</h1>
+        <el-button v-if="taskId && !loading && !error" :disabled="ballot?.saving" @click="setBlind(!blind)">
+          {{ blind ? t('blind.leave') : t('blind.title') }}
+        </el-button>
+        <el-button v-if="historyOnly" @click="setBlind(false)">{{ t('blind.leave') }}</el-button>
       </div>
     </div>
 
@@ -89,10 +120,39 @@ marked.setOptions({
       <span>{{ t('compare.loading') }}</span>
     </div>
 
-    <el-alert v-else-if="error" :title="error" type="error" show-icon />
+    <el-alert v-else-if="error" :title="error" type="error" show-icon :closable="false">
+      <el-button size="small" @click="loadData(taskId)">{{ t('common.retry') }}</el-button>
+    </el-alert>
 
+    <BlindReviewPanel ref="ballot" v-else-if="blind" :key="taskId" :task-id="taskId" :criteria="taskCriteria" :runs="runs" :labels="labels" @saved="reveal" />
     <template v-else>
-      <el-empty v-if="runs.length === 0" :description="t('compare.noRuns')">
+      <section v-if="reviews.length" :aria-label="t('blind.history')" class="review-history">
+        <h2 v-if="!historyOnly">{{ t('blind.history') }}</h2>
+        <el-card v-for="review in reviews" :key="review.id" shadow="never">
+          <strong>{{ t(`blind.verdict.${review.verdict}`) }}</strong> · <time :datetime="review.createdAt">{{ formatDate(review.createdAt) }}</time>
+          <p>{{ t('blind.answer', { side: 'A' }) }}: {{ labels.get(review.runAId) ?? review.runAId }}</p>
+          <p>{{ t('blind.answer', { side: 'B' }) }}: {{ labels.get(review.runBId) ?? review.runBId }}</p>
+          <blockquote>{{ review.reason }}</blockquote>
+          <table v-if="review.assessment?.length" class="assessment">
+            <caption>{{ t('criteria.snapshot') }}</caption>
+            <thead><tr><th scope="col">{{ t('criteria.title') }}</th><th scope="col">{{ t('blind.answer', { side: 'A' }) }}</th><th scope="col">{{ t('blind.answer', { side: 'B' }) }}</th></tr></thead>
+            <tbody><tr v-for="row in review.assessment" :key="row.text">
+              <th scope="row">{{ t(`criteria.${row.kind}`) }} · {{ row.text }}</th>
+              <td>{{ t(`criteria.${row.a}`) }}</td><td>{{ t(`criteria.${row.b}`) }}</td>
+            </tr></tbody>
+          </table>
+          <details v-if="historyOnly">
+            <summary>{{ t('blind.readAnswers') }}</summary>
+            <BlindReviewPrompts :snapshots="[byId.get(review.runAId)?.inputSnapshot ?? null, byId.get(review.runBId)?.inputSnapshot ?? null]" />
+            <template v-for="(id, i) in [review.runAId, review.runBId]" :key="id">
+              <strong>{{ t('blind.answer', { side: i === 0 ? 'A' : 'B' }) }}</strong>
+              <pre>{{ byId.get(id)?.output }}</pre>
+            </template>
+          </details>
+        </el-card>
+      </section>
+      <el-empty v-if="historyOnly && !reviews.length" :description="t('blind.noHistory')" />
+      <el-empty v-else-if="!historyOnly && runs.length === 0" :description="t('compare.noRuns')">
         <template #extra>
           <el-button type="primary" @click="router.push({ name: 'task-detail', params: { id: taskId } })">
             {{ t('compare.goToTask') }}
@@ -100,7 +160,7 @@ marked.setOptions({
         </template>
       </el-empty>
 
-      <template v-else>
+      <template v-else-if="!historyOnly">
         <div class="summary-bar">
           <div class="summary-item">
             <span class="summary-label">{{ t('compare.task') }}</span>
@@ -127,13 +187,13 @@ marked.setOptions({
               <el-tag
                 :type="r.status === 'completed' ? 'success' : r.status === 'error' ? 'danger' : r.status === 'running' ? 'primary' : 'warning'"
                 size="small"
-              >{{ r.status }}</el-tag>
+              >{{ t(`status.${r.status}`) }}</el-tag>
             </div>
 
             <div class="col-stats">
-              <div v-if="r.latencyMs != null" class="stat">
-                <span class="stat-label">{{ t('compare.latency') }}</span>
-                <span class="stat-value mono">{{ formatLatency(r.latencyMs) }}</span>
+              <div v-if="r.totalMs != null" class="stat">
+                <span class="stat-label">{{ t('compare.duration') }}</span>
+                <span class="stat-value mono">{{ formatLatency(r.totalMs) }}</span>
               </div>
               <div v-if="r.score != null" class="stat">
                 <span class="stat-label">{{ t('compare.score') }}</span>
@@ -145,6 +205,11 @@ marked.setOptions({
               </div>
             </div>
 
+            <RunInput class="col-input" :snapshot="r.inputSnapshot" :error="r.inputSnapshotError" />
+            <template v-if="stoppedEarly(r.status)">
+              <p v-if="r.error" class="col-diagnostic">{{ r.error }}</p>
+              <strong v-if="r.output?.trim()" class="partial-label">{{ t('compare.partialOutput') }}</strong>
+            </template>
             <div class="col-output markdown-body" v-html="renderMarkdown(r.output)"></div>
 
             <div v-if="r.aiScores && r.aiScores.length > 0" class="col-ai-scores">
@@ -172,6 +237,15 @@ marked.setOptions({
 </template>
 
 <style scoped>
+.review-history { display: grid; gap: 10px; overflow-wrap: anywhere; }
+.review-history p { margin: 5px 0; }
+.assessment { margin-block: 14px; border-collapse: collapse; width: 100%; text-align: start; }
+.assessment caption { text-align: start; font-weight: 600; }
+.assessment :is(th, td) { text-align: start; padding: 6px; border-bottom: 1px solid var(--border); }
+.review-history details { margin-top: 10px; }
+.review-history summary { cursor: pointer; }
+.review-history pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+.review-history blockquote { white-space: pre-wrap; margin: 10px 0 0; padding-inline-start: 12px; border-inline-start: 3px solid var(--border); }
 .page {
   display: flex;
   flex-direction: column;
@@ -331,6 +405,10 @@ marked.setOptions({
 .mono {
   font-family: var(--mono);
 }
+
+.col-input { margin: 0 16px; }
+.col-diagnostic, .partial-label { margin: 0 16px; font-size: 13px; }
+.col-diagnostic { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .col-output {
   padding: 0 16px;

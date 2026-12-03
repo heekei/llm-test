@@ -88,7 +88,7 @@ defineExpose({ openDialog });
             <h3>{{ template.title }}</h3>
             <div class="template-tags">
               <el-tag v-if="template.mode === 'agentic'" size="small" type="danger" effect="dark">Agent</el-tag>
-              <el-tag size="small" :type="template.category === 'reasoning' ? 'primary' : template.category === 'coding' ? '' : template.category === 'agentic' ? 'danger' : template.category === 'creative' ? 'warning' : template.category === 'knowledge' ? 'success' : template.category === 'safety' ? 'danger' : 'info'">
+              <el-tag size="small" :type="template.category === 'reasoning' ? 'primary' : template.category === 'coding' ? 'primary' : template.category === 'agentic' ? 'danger' : template.category === 'creative' ? 'warning' : template.category === 'knowledge' ? 'success' : template.category === 'safety' ? 'danger' : 'info'">
                 {{ t(`categories.${template.category}`) }}
               </el-tag>
             </div>

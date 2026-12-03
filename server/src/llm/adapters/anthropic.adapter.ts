@@ -3,6 +3,7 @@ import { Observable, Subject } from 'rxjs';
 import {
   LlmAdapter,
   StreamChatParams,
+  ChatParams,
   AgentChatParams,
   AgentTurnResponse,
   ContentBlock,
@@ -153,8 +154,24 @@ export class AnthropicAdapter implements LlmAdapter {
     return subject.asObservable();
   }
 
-  async chat(params: StreamChatParams): Promise<string> {
+  async chat(params: ChatParams): Promise<string> {
     const body = this.buildRequestBody(params, false);
+    const files = params.referenceFiles;
+    if (files?.length) {
+      const content: object[] = [{ type: 'text', text: params.userPrompt }];
+      for (const { name, mediaType, data } of files) {
+        const source = { type: 'base64', media_type: mediaType, data };
+        if (mediaType === 'application/pdf') {
+          content.push({ type: 'document', title: name, source });
+        } else {
+          content.push(
+            { type: 'text', text: `参考附件：${JSON.stringify(name)}` },
+            { type: 'image', source },
+          );
+        }
+      }
+      body.messages[0].content = content;
+    }
 
     const base = this.normalizeBaseUrl(params.apiBaseUrl);
     const url = `${base}/v1/messages`;
@@ -167,24 +184,27 @@ export class AnthropicAdapter implements LlmAdapter {
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify(body),
+      signal: params.signal,
+      redirect: 'manual',
+    }).catch(() => {
+      params.signal?.throwIfAborted();
+      throw new Error('API request failed');
     });
 
     if (!response.ok) {
-      const errText = await response.text();
-      throw new Error(`API error: ${response.status} ${errText}`);
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`API error: ${response.status}`);
     }
 
-    const data = await response.json();
-    // Filter out thinking content blocks — only return text
-    const textBlocks = (data.content || []).filter(
-      (c: any) => c.type === 'text',
+    const data = await response.json().catch(() => {
+      params.signal?.throwIfAborted();
+      throw new Error('API response is not valid JSON');
+    });
+    const blocks = Array.isArray(data?.content) ? data.content : [];
+    const textBlocks = blocks.filter(
+      (c: any) => c?.type === 'text' && typeof c.text === 'string',
     );
-    const content = textBlocks.map((c: any) => c.text).join('');
-    if (!content) {
-      Logger.warn('Anthropic chat response missing text content', data);
-      return '';
-    }
-    return content;
+    return textBlocks.map((c: any) => c.text).join('');
   }
 
   /**
@@ -239,11 +259,14 @@ export class AnthropicAdapter implements LlmAdapter {
           'anthropic-version': '2023-06-01',
         },
         body: JSON.stringify(body),
+        signal: params.signal,
       });
 
       if (!response.ok) {
         const errText = await response.text();
-        Logger.error(`Anthropic API error ${response.status}: ${errText}`);
+        if (!params.signal?.aborted) {
+          Logger.error(`Anthropic API error ${response.status}: ${errText}`);
+        }
         throw new Error(`API error: ${response.status} ${errText}`);
       }
 
@@ -254,6 +277,7 @@ export class AnthropicAdapter implements LlmAdapter {
 
       while (true) {
         const { done, value } = await reader.read();
+        params.signal?.throwIfAborted();
         if (done) break;
 
         buffer += decoder.decode(value, { stream: true });
@@ -262,6 +286,7 @@ export class AnthropicAdapter implements LlmAdapter {
         buffer = lines.pop()!;
 
         for (const line of lines) {
+          params.signal?.throwIfAborted();
           const trimmed = line.trim();
           if (!trimmed) continue;
           const dataPrefix = trimmed.startsWith('data: ')
@@ -299,7 +324,9 @@ export class AnthropicAdapter implements LlmAdapter {
       );
       subject.complete();
     } catch (error) {
-      Logger.error('Anthropic streamChat error:', error);
+      if (!params.signal?.aborted) {
+        Logger.error('Anthropic streamChat error:', error);
+      }
       subject.error(error);
     }
   }
@@ -394,6 +421,7 @@ export class AnthropicAdapter implements LlmAdapter {
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify(body),
+      signal: params.signal,
     });
 
     if (!response.ok) {
@@ -590,6 +618,7 @@ export class AnthropicAdapter implements LlmAdapter {
           'anthropic-version': '2023-06-01',
         },
         body: JSON.stringify(body),
+        signal: params.signal,
       });
 
       if (!response.ok) {
@@ -610,6 +639,7 @@ export class AnthropicAdapter implements LlmAdapter {
 
       while (true) {
         const { done, value } = await reader.read();
+        params.signal?.throwIfAborted();
         if (done) break;
 
         buffer += decoder.decode(value, { stream: true });
@@ -618,6 +648,7 @@ export class AnthropicAdapter implements LlmAdapter {
         buffer = lines.pop()!;
 
         for (const line of lines) {
+          params.signal?.throwIfAborted();
           const trimmed = line.trim();
           if (!trimmed) continue;
           const dataPrefix = trimmed.startsWith('data: ')
@@ -715,7 +746,9 @@ export class AnthropicAdapter implements LlmAdapter {
       subject.next(JSON.stringify({ kind: 'message_stop' }));
       subject.complete();
     } catch (error) {
-      Logger.error('Anthropic streamAgentTurn error:', error);
+      if (!params.signal?.aborted) {
+        Logger.error('Anthropic streamAgentTurn error:', error);
+      }
       subject.error(error);
     }
   }

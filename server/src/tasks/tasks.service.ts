@@ -1,10 +1,33 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
-import { Observable, Subject } from 'rxjs';
+import {
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import {
+  fromEvent,
+  lastValueFrom,
+  Observable,
+  Subject,
+  takeUntil,
+  tap,
+} from 'rxjs';
+import { Prisma } from '@prisma/client';
+import { RunLifecycleService } from '../common/run-lifecycle.service';
+import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
+import { retrySqliteBusy } from '../prisma/retry-sqlite-busy';
 import { EncryptionService } from '../common/encryption.service';
+import { parseCriteria } from '../common/parse-json-array';
+import { serializeRunInputSnapshot } from '../common/run-input-snapshot';
+import { parseRunData } from '../common/run-view';
+import { runDurationMs } from '../common/run-duration';
 import { AdapterFactory } from '../llm/factories/adapter.factory';
 import { CreateTaskDto, UpdateTaskDto } from './dto/task.dto';
-import { RunTargetDto } from './dto/run-task.dto';
+import {
+  isValidRunTargetBatch,
+  RUN_TARGET_BATCH_ERROR,
+  RunTargetDto,
+} from './dto/run-task.dto';
 import { AgentService } from '../agent/agent.service';
 
 interface SseEvent {
@@ -18,6 +41,7 @@ export class TasksService {
     private encryption: EncryptionService,
     private adapterFactory: AdapterFactory,
     private agentService: AgentService,
+    private readonly lifecycle: RunLifecycleService,
   ) {}
 
   async findAll() {
@@ -42,8 +66,12 @@ export class TasksService {
     return this.parseDefaultTargets(task);
   }
 
-  create(dto: CreateTaskDto) {
-    const data: any = { ...dto };
+  async create(dto: CreateTaskDto) {
+    const { requestId, ...taskData } = dto;
+    const data: any = taskData;
+    if (requestId !== undefined) data.id = requestId;
+    if (dto.criteria !== undefined)
+      data.criteria = JSON.stringify(dto.criteria);
     if (dto.defaultTargets && dto.defaultTargets.length > 0) {
       data.defaultTargets = JSON.stringify(dto.defaultTargets);
     } else {
@@ -59,11 +87,29 @@ export class TasksService {
     } else {
       delete data.attachmentFiles;
     }
-    return this.prisma.task.create({ data });
+    try {
+      const task = await this.prisma.task.create({ data });
+      return { ...task, criteria: parseCriteria(task.criteria) };
+    } catch (error) {
+      if (
+        requestId !== undefined &&
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        const driver = error.meta?.driverAdapterError as
+          | { cause?: { constraint?: { fields?: string[] } } }
+          | undefined;
+        const fields = driver?.cause?.constraint?.fields;
+        if (fields?.length === 1 && fields[0] === 'id') {
+          throw new ConflictException('该 requestId 已用于创建任务');
+        }
+      }
+      throw error;
+    }
   }
 
   private parseDefaultTargets(task: any): any {
-    const result = { ...task };
+    const result = { ...task, criteria: parseCriteria(task.criteria) };
     if (task.defaultTargets && typeof task.defaultTargets === 'string') {
       try {
         result.defaultTargets = JSON.parse(task.defaultTargets);
@@ -79,33 +125,7 @@ export class TasksService {
       }
     }
     if (task.runs) {
-      result.runs = task.runs.map((run: any) => this.parseRunAiScores(run));
-    }
-    return result;
-  }
-
-  private parseRunAiScores(run: any): any {
-    let result = { ...run };
-    if (run.aiScores && typeof run.aiScores === 'string') {
-      try {
-        result = { ...result, aiScores: JSON.parse(run.aiScores) };
-      } catch {
-        result = { ...result, aiScores: null };
-      }
-    }
-    if (run.agentTrace && typeof run.agentTrace === 'string') {
-      try {
-        result = { ...result, agentTrace: JSON.parse(run.agentTrace) };
-      } catch {
-        result = { ...result, agentTrace: null };
-      }
-    }
-    if (run.agentStats && typeof run.agentStats === 'string') {
-      try {
-        result = { ...result, agentStats: JSON.parse(run.agentStats) };
-      } catch {
-        result = { ...result, agentStats: null };
-      }
+      result.runs = task.runs.map(parseRunData);
     }
     return result;
   }
@@ -113,11 +133,19 @@ export class TasksService {
   async update(id: string, dto: UpdateTaskDto) {
     await this.findOne(id);
     const data: any = { ...dto };
+    if (dto.criteria !== undefined)
+      data.criteria = JSON.stringify(dto.criteria);
     // JSON-stringify tools array if present (SQLite text field)
     if (dto.tools !== undefined) {
       data.tools = dto.tools ? JSON.stringify(dto.tools) : null;
     }
-    return this.prisma.task.update({ where: { id }, data });
+    if (dto.attachmentFiles !== undefined) {
+      data.attachmentFiles = dto.attachmentFiles?.length
+        ? JSON.stringify(dto.attachmentFiles)
+        : null;
+    }
+    const task = await this.prisma.task.update({ where: { id }, data });
+    return { ...task, criteria: parseCriteria(task.criteria) };
   }
 
   async remove(id: string) {
@@ -130,9 +158,9 @@ export class TasksService {
 
     void (async () => {
       try {
-        const task = await this.prisma.task.findUnique({
-          where: { id: taskId },
-        });
+        const task = await retrySqliteBusy(() =>
+          this.prisma.task.findUnique({ where: { id: taskId } }),
+        );
         if (!task) {
           out.next({
             data: JSON.stringify({
@@ -144,18 +172,23 @@ export class TasksService {
           return;
         }
 
-        // Create TaskRun rows for each target
-        const runs = await Promise.all(
-          targets.map((t) =>
-            this.prisma.taskRun.create({
-              data: {
-                taskId,
-                providerId: t.providerId,
-                modelId: t.modelId,
-                status: 'running',
-                startedAt: new Date(),
-              },
-            }),
+        if (!isValidRunTargetBatch(targets)) {
+          throw new Error(RUN_TARGET_BATCH_ERROR);
+        }
+        const inputSnapshot = await serializeRunInputSnapshot(task);
+        const rows = targets.map(({ providerId, modelId }) => ({
+          id: randomUUID(),
+          taskId,
+          providerId,
+          modelId,
+          ...this.lifecycle.claimFields(),
+          inputSnapshot,
+          status: 'running',
+          startedAt: new Date(),
+        }));
+        const runs = await retrySqliteBusy(() =>
+          this.prisma.$transaction(
+            rows.map((data) => this.prisma.taskRun.create({ data })),
           ),
         );
 
@@ -171,17 +204,26 @@ export class TasksService {
           });
         }
 
-        // Run each target in parallel
-        let pending = runs.length;
-        runs.forEach((run, i) => {
-          void this.executeRun(task, run, targets[i], out).finally(() => {
-            pending--;
-            if (pending === 0) {
-              out.next({ data: JSON.stringify({ type: 'done' }) });
-              out.complete();
+        await Promise.all(
+          runs.map(async (run, i) => {
+            try {
+              const signal = await this.lifecycle.track(run.id);
+              await this.executeRun(task, run, targets[i], out, signal);
+            } catch {
+              out.next({
+                data: JSON.stringify({
+                  type: 'status_unconfirmed',
+                  runId: run.id,
+                  error: '无法确认运行终态，请查看最新运行状态',
+                }),
+              });
+            } finally {
+              this.lifecycle.release(run.id);
             }
-          });
-        });
+          }),
+        );
+        out.next({ data: JSON.stringify({ type: 'done' }) });
+        out.complete();
       } catch (err: any) {
         out.next({
           data: JSON.stringify({ type: 'error', error: err.message }),
@@ -198,110 +240,99 @@ export class TasksService {
     run: any,
     target: RunTargetDto,
     out: Subject<SseEvent>,
+    signal: AbortSignal,
   ) {
-    // Route to AgentService for agentic mode
-    if (task.mode === 'agentic') {
-      const provider = await this.prisma.provider.findUnique({
-        where: { id: target.providerId },
-      });
-      if (!provider) throw new Error(`Provider ${target.providerId} not found`);
-      const apiKey = this.encryption.decrypt(provider.apiKey);
-      return this.agentService.runAgent(
-        task,
-        run,
-        target,
-        provider,
-        apiKey,
-        out,
-      );
-    }
-
     const startTime = Date.now();
     let firstTokenTime: number | null = null;
     let accumulated = '';
     let accumulatedThinking = '';
+    let failure: string | undefined;
+    const finish = (data: Prisma.TaskRunUpdateManyMutationInput) =>
+      this.lifecycle.finish(run.id, data);
 
     try {
-      const provider = await this.prisma.provider.findUnique({
-        where: { id: target.providerId },
-      });
+      signal.throwIfAborted();
+      const provider = await retrySqliteBusy(() =>
+        this.prisma.provider.findUnique({ where: { id: target.providerId } }),
+      );
       if (!provider) throw new Error(`Provider ${target.providerId} not found`);
 
-      const adapter = this.adapterFactory.get(provider.adapterType);
+      signal.throwIfAborted();
       const apiKey = this.encryption.decrypt(provider.apiKey);
+      if (task.mode === 'agentic') {
+        return this.agentService.runAgent(
+          task,
+          run,
+          target,
+          provider,
+          apiKey,
+          out,
+          signal,
+          finish,
+          () => this.lifecycle.checkpoint(run.id),
+        );
+      }
 
-      await new Promise<void>((resolve, reject) => {
-        adapter
-          .streamChat({
-            apiBaseUrl: provider.apiBaseUrl,
-            apiKey,
-            modelId: target.modelId,
-            systemPrompt: task.systemPrompt ?? undefined,
-            userPrompt: task.prompt,
-            temperature: task.temperature,
-            maxTokens: task.maxTokens,
-            thinkingBudgetTokens: task.thinkingBudgetTokens ?? undefined,
-            reasoningEffort: task.reasoningEffort ?? undefined,
-          })
-          .subscribe({
-            next: (raw) => {
-              if (firstTokenTime === null) firstTokenTime = Date.now();
-              // Parse JSON envelope { kind: "text"|"thinking", content: string }
-              try {
-                const delta = JSON.parse(raw);
-                if (delta.kind === 'thinking') {
-                  accumulatedThinking += delta.content;
-                  out.next({
-                    data: JSON.stringify({
-                      type: 'thinking',
-                      runId: run.id,
-                      content: delta.content,
-                    }),
-                  });
-                } else {
-                  accumulated += delta.content;
-                  out.next({
-                    data: JSON.stringify({
-                      type: 'delta',
-                      runId: run.id,
-                      content: delta.content,
-                    }),
-                  });
-                }
-              } catch {
-                // Legacy plain-text fallback (shouldn't happen, but be safe)
-                accumulated += raw;
-                out.next({
-                  data: JSON.stringify({
-                    type: 'delta',
-                    runId: run.id,
-                    content: raw,
-                  }),
-                });
+      await this.lifecycle.checkpoint(run.id);
+      signal.throwIfAborted();
+      const adapter = this.adapterFactory.get(provider.adapterType);
+      const stream = adapter.streamChat({
+        apiBaseUrl: provider.apiBaseUrl,
+        apiKey,
+        modelId: target.modelId,
+        systemPrompt: task.systemPrompt ?? undefined,
+        userPrompt: task.prompt,
+        temperature: task.temperature,
+        maxTokens: task.maxTokens,
+        thinkingBudgetTokens: task.thinkingBudgetTokens ?? undefined,
+        reasoningEffort: task.reasoningEffort ?? undefined,
+        signal,
+      });
+      await lastValueFrom(
+        stream.pipe(
+          takeUntil(fromEvent(signal, 'abort')),
+          tap((raw) => {
+            let type = 'delta';
+            let content = raw;
+            try {
+              const delta = JSON.parse(raw);
+              if (typeof delta?.content === 'string') {
+                content = delta.content;
+                if (delta.kind === 'thinking') type = 'thinking';
               }
-            },
-            error: (err) => reject(err as Error),
-            complete: () => resolve(),
-          });
-      });
+            } catch {
+              /* 兼容直接返回文本的适配器。 */
+            }
+            if (firstTokenTime === null && content.length)
+              firstTokenTime = Date.now();
+            if (type === 'thinking') accumulatedThinking += content;
+            else accumulated += content;
+            out.next({
+              data: JSON.stringify({ type, runId: run.id, content }),
+            });
+          }),
+        ),
+        { defaultValue: undefined },
+      );
+      signal.throwIfAborted();
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
+    }
 
-      const completedAt = new Date();
-      const totalMs = Date.now() - startTime;
-      const latencyMs =
-        firstTokenTime !== null ? firstTokenTime - startTime : null;
-
-      await this.prisma.taskRun.update({
-        where: { id: run.id },
-        data: {
-          status: 'completed',
-          output: accumulated,
-          thinkingOutput: accumulatedThinking || null,
-          completedAt,
-          firstTokenAt: firstTokenTime ? new Date(firstTokenTime) : null,
-          latencyMs,
-        },
-      });
-
+    const completedAt = new Date();
+    const latencyMs =
+      firstTokenTime === null ? null : firstTokenTime - startTime;
+    const outcome = await finish({
+      status: failure === undefined ? 'completed' : 'error',
+      error: failure ?? null,
+      output: failure === undefined ? accumulated : accumulated || null,
+      thinkingOutput: accumulatedThinking || null,
+      completedAt,
+      latencyMs,
+      firstTokenAt: firstTokenTime === null ? null : new Date(firstTokenTime),
+    });
+    if (!outcome) throw new Error('无法确认运行终态');
+    if (outcome.status === 'completed') {
       out.next({
         data: JSON.stringify({
           type: 'complete',
@@ -309,25 +340,15 @@ export class TasksService {
           output: accumulated,
           thinkingOutput: accumulatedThinking || null,
           latencyMs,
-          totalMs,
+          totalMs: runDurationMs(run.startedAt, completedAt),
         }),
       });
-    } catch (err: any) {
-      await this.prisma.taskRun.update({
-        where: { id: run.id },
-        data: {
-          status: 'error',
-          error: err.message,
-          output: accumulated || null,
-          thinkingOutput: accumulatedThinking || null,
-          completedAt: new Date(),
-        },
-      });
+    } else {
       out.next({
         data: JSON.stringify({
-          type: 'error',
+          type: outcome.status,
           runId: run.id,
-          error: err.message,
+          error: outcome.error ?? undefined,
         }),
       });
     }

@@ -6,13 +6,18 @@ export async function listTasks(): Promise<Task[]> {
   return res.data;
 }
 
-export async function getTask(id: string): Promise<Task> {
-  const res = await apiClient.get<Task>(`/tasks/${id}`);
+export async function getTask(id: string, signal?: AbortSignal): Promise<Task> {
+  const res = await apiClient.get<Task>(`/tasks/${id}`, signal ? { signal, timeout: 10_000 } : undefined);
   return res.data;
 }
 
 export async function createTask(input: CreateTaskInput): Promise<Task> {
-  const res = await apiClient.post<Task>('/tasks', input);
+  const res = await apiClient.post<Task>('/tasks', input, { timeout: 30_000 });
+  return res.data;
+}
+
+export async function updateTaskCriteria(id: string, criteria: NonNullable<Task['criteria']>): Promise<Task> {
+  const res = await apiClient.patch<Task>(`/tasks/${id}`, { criteria });
   return res.data;
 }
 

@@ -1,16 +1,39 @@
-import { IsArray, ValidateNested, IsString } from 'class-validator';
+import { IsObject, Matches, ValidateBy, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
 
+const MAX_RUN_TARGETS = 8;
+export const RUN_TARGET_BATCH_ERROR = `Expected between 1 and ${MAX_RUN_TARGETS} unique run targets`;
+
+export function isValidRunTargetBatch(targets: unknown): boolean {
+  return (
+    Array.isArray(targets) &&
+    targets.length > 0 &&
+    targets.length <= MAX_RUN_TARGETS &&
+    new Set(
+      targets.map((target) =>
+        JSON.stringify([target?.providerId, target?.modelId]),
+      ),
+    ).size === targets.length
+  );
+}
+
 export class RunTargetDto {
-  @IsString()
+  @Matches(/\S/)
   providerId: string;
 
-  @IsString()
+  @Matches(/\S/)
   modelId: string;
 }
 
 export class RunTaskDto {
-  @IsArray()
+  @ValidateBy({
+    name: 'runTargetBatch',
+    validator: {
+      validate: isValidRunTargetBatch,
+      defaultMessage: () => RUN_TARGET_BATCH_ERROR,
+    },
+  })
+  @IsObject({ each: true })
   @ValidateNested({ each: true })
   @Type(() => RunTargetDto)
   targets: RunTargetDto[];

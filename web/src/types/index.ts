@@ -39,8 +39,21 @@ export interface AgentStats {
   toolExecTimeMs?: number;
 }
 
+export interface TaskCriterion {
+  kind: 'required' | 'quality';
+  text: string;
+}
+
+export type CriterionMark = 'pass' | 'fail' | 'unclear';
+
+export interface CriterionAssessment extends TaskCriterion {
+  a: CriterionMark;
+  b: CriterionMark;
+}
+
 export interface Task {
   id: string;
+  criteria?: TaskCriterion[];
   title: string;
   description?: string | null;
   systemPrompt?: string | null;
@@ -77,16 +90,35 @@ export interface AiScoreResult {
   judgedAt: string;
 }
 
+export interface RunInputSnapshot {
+  version: 1;
+  prompt: string;
+  systemPrompt: string | null;
+  temperature: number;
+  maxTokens: number;
+  thinkingBudgetTokens: number | null;
+  reasoningEffort: string | null;
+  mode: string;
+  tools: string[] | null;
+  maxIterations: number | null;
+  agentTimeoutSec: number | null;
+  dockerImage: string | null;
+  attachmentFiles: (AttachmentFile & { sha256?: string })[] | null;
+}
+
 export interface TaskRun {
   id: string;
   taskId: string;
+  inputSnapshot?: RunInputSnapshot | null;
+  inputSnapshotError?: 'unreadable';
   providerId?: string | null;
   modelId: string;
-  status: 'pending' | 'running' | 'completed' | 'error';
+  status: 'pending' | 'running' | 'cancelling' | 'cancelled' | 'interrupted' | 'completed' | 'error';
   output?: string | null;
   thinkingOutput?: string | null;
   error?: string | null;
   latencyMs?: number | null;
+  totalMs?: number | null;
   tokensIn?: number | null;
   tokensOut?: number | null;
   score?: number | null;
@@ -124,6 +156,8 @@ export interface UpdateProviderInput {
 }
 
 export interface CreateTaskInput {
+  requestId?: string;
+  criteria?: TaskCriterion[];
   title: string;
   description?: string;
   systemPrompt?: string;

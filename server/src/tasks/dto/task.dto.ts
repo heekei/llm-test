@@ -5,10 +5,40 @@ import {
   Min,
   Max,
   IsArray,
+  IsObject,
   ValidateNested,
   IsIn,
+  ArrayMaxSize,
+  ArrayUnique,
+  Length,
+  Matches,
+  ValidateBy,
+  ValidateIf,
 } from 'class-validator';
-import { Type } from 'class-transformer';
+import {
+  ATTACHMENT_NAME,
+  DUPLICATE_ATTACHMENT_NAME_MESSAGE,
+  hasUniqueAttachmentNames,
+} from '../../common/attachment-name';
+import { Transform, Type } from 'class-transformer';
+
+const uniqueAttachmentNames = {
+  name: 'uniqueAttachmentNames',
+  validator: {
+    validate: hasUniqueAttachmentNames,
+    defaultMessage: () => DUPLICATE_ATTACHMENT_NAME_MESSAGE,
+  },
+};
+
+export class CriterionInput {
+  @IsIn(['required', 'quality'])
+  kind: 'required' | 'quality';
+
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @Length(1, 200)
+  text: string;
+}
 
 export class DefaultTargetInput {
   @IsString()
@@ -22,6 +52,21 @@ export class DefaultTargetInput {
 }
 
 export class CreateTaskDto {
+  @ValidateIf((_, value) => value !== undefined)
+  @Matches(/^[0-9a-f]{32}$/, {
+    message: 'requestId 必须是 32 位小写十六进制字符串',
+  })
+  requestId?: string;
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsArray()
+  @ArrayMaxSize(8)
+  @ArrayUnique((item: CriterionInput) => item?.text)
+  @IsObject({ each: true })
+  @ValidateNested({ each: true })
+  @Type(() => CriterionInput)
+  criteria?: CriterionInput[];
+
   @IsString()
   title: string;
 
@@ -90,16 +135,18 @@ export class CreateTaskDto {
 
   @IsOptional()
   @IsArray()
+  @ValidateBy(uniqueAttachmentNames)
+  @IsObject({ each: true })
   @ValidateNested({ each: true })
   @Type(() => AttachmentFileInput)
   attachmentFiles?: AttachmentFileInput[];
 }
 
 export class AttachmentFileInput {
-  @IsString()
+  @Matches(ATTACHMENT_NAME)
   filename: string;
 
-  @IsString()
+  @Matches(ATTACHMENT_NAME)
   originalName: string;
 
   @IsString()
@@ -107,6 +154,22 @@ export class AttachmentFileInput {
 }
 
 export class UpdateTaskDto {
+  @IsOptional()
+  @IsArray()
+  @ValidateBy(uniqueAttachmentNames)
+  @IsObject({ each: true })
+  @ValidateNested({ each: true })
+  @Type(() => AttachmentFileInput)
+  attachmentFiles?: AttachmentFileInput[];
+  @ValidateIf((_, value) => value !== undefined)
+  @IsArray()
+  @ArrayMaxSize(8)
+  @ArrayUnique((item: CriterionInput) => item?.text)
+  @IsObject({ each: true })
+  @ValidateNested({ each: true })
+  @Type(() => CriterionInput)
+  criteria?: CriterionInput[];
+
   @IsOptional()
   @IsString()
   title?: string;

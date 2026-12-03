@@ -19,6 +19,8 @@
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
+    "prisma:deploy": "node scripts/migrate-deploy.cjs",
+    "test:prisma-deploy": "node --test scripts/migrate-deploy.test.cjs",
     "prisma:studio": "prisma studio"
   },
   "dependencies": {

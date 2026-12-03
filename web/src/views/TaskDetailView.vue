@@ -1,18 +1,20 @@
 <script setup lang="ts">
-import { onMounted, ref, reactive, computed, onUnmounted } from 'vue';
+import { ref, reactive, computed, watch, watchEffect } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { ArrowLeft } from '@element-plus/icons-vue';
-import type { RunTarget, Task, TaskRun, AiScoreResult, ModelInfo } from '../types';
+import type { RunTarget, Task, TaskRun, ModelInfo, RunInputSnapshot } from '../types';
 import { getTask, deleteTask, getRunStreamUrl } from '../api/tasks';
-import { scoreRun, aiScoreRun, getAiScoreStatus, deleteAiScore } from '../api/runs';
+import { getRun, cancelRun, scoreRun, aiScoreRun, getAiScoreStatus, deleteAiScore } from '../api/runs';
 import { getAllModels } from '../api/providers';
 import { useSse } from '../composables/useSse';
-import { useRunStore } from '../stores/runStore';
+import { isUnfinishedRun, useRunStore, type RunPanel } from '../stores/runStore';
+import TaskCriteriaCard from '../components/tasks/TaskCriteriaCard.vue';
 import ModelSelector from '../components/tasks/ModelSelector.vue';
 import StreamingOutput from '../components/runs/StreamingOutput.vue';
 import AiScorePanel from '../components/runs/AiScorePanel.vue';
 import AgentTrace from '../components/runs/AgentTrace.vue';
+import RunInput from '../components/runs/RunInput.vue';
 import { ElMessageBox, ElMessage } from 'element-plus';
 
 const route = useRoute();
@@ -22,33 +24,22 @@ const taskId = computed(() => route.params.id as string);
 const runStore = useRunStore();
 
 const task = ref<Task | null>(null);
+const completedRunInputs = reactive(new Map<string, TaskRun['inputSnapshot']>());
+const inputsByRunId = computed(() => new Map([
+  ...(task.value?.runs ?? []).map(run => [run.id, run.inputSnapshot] as const),
+  ...completedRunInputs,
+]));
 const loading = ref(false);
 const loadError = ref('');
 const targets = ref<RunTarget[]>([]);
 
-interface RunPanel {
-  key: string;
-  runId?: string;
-  providerId: string;
-  providerName: string;
-  modelId: string;
-  status: 'pending' | 'running' | 'completed' | 'error';
-  content: string;
-  thinkingContent: string;
-  latencyMs?: number | null;
-  error?: string | null;
-  score?: number | null;
-  scoreNote?: string;
-  aiScores?: AiScoreResult[] | null;
-  savingScore?: boolean;
-  scoreError?: string;
-  agentTrace?: any[];
-  currentIteration?: number;
-}
-
 const runPanels = reactive<Record<string, RunPanel>>({});
+const cancelRequests = reactive(new Set<string>());
+const runStateChecks = reactive(new Set<string>());
 
-let syncTimer: ReturnType<typeof setInterval> | null = null;
+let viewSignal: AbortSignal;
+let streamingTaskId: string;
+let missingRunLookups = 3;
 
 function syncFromStore() {
   const stored = runStore.getRun(taskId.value);
@@ -58,7 +49,7 @@ function syncFromStore() {
   }
   for (const key in stored.panels) {
     const sp = stored.panels[key];
-    if (!runPanels[key]) {
+    if (!runPanels[key] || (runPanels[key].runId && runPanels[key].runId !== sp.runId)) {
       runPanels[key] = { ...sp };
     } else {
       const lp = runPanels[key];
@@ -66,7 +57,7 @@ function syncFromStore() {
       lp.status = sp.status;
       lp.content = sp.content;
       lp.thinkingContent = sp.thinkingContent;
-      lp.latencyMs = sp.latencyMs;
+      lp.totalMs = sp.totalMs;
       lp.error = sp.error;
       lp.aiScores = sp.aiScores;
       lp.agentTrace = sp.agentTrace;
@@ -78,15 +69,15 @@ function syncFromStore() {
   }
 }
 
-const { startStream, stopStream } = useSse({
+const { startStream, stopStream, isStreaming } = useSse({
   onCreated: (runId, providerId, modelId) => {
-    runStore.setRunId(taskId.value, providerId, modelId, runId);
+    runStore.setRunId(streamingTaskId, providerId, modelId, runId);
   },
   onThinking: (runId, content) => {
-    runStore.appendThinking(taskId.value, runId, content);
-    const panel = runStore.getPanelByRunId(taskId.value, runId);
+    runStore.appendThinking(streamingTaskId, runId, content);
+    const panel = runStore.getPanelByRunId(streamingTaskId, runId);
     if (panel && panel.currentIteration > 0) {
-      runStore.appendAgentTrace(taskId.value, runId, {
+      runStore.appendAgentTrace(streamingTaskId, runId, {
         iteration: panel.currentIteration,
         kind: 'thinking',
         content,
@@ -95,10 +86,10 @@ const { startStream, stopStream } = useSse({
     }
   },
   onDelta: (runId, content) => {
-    runStore.appendDelta(taskId.value, runId, content);
-    const panel = runStore.getPanelByRunId(taskId.value, runId);
+    runStore.appendDelta(streamingTaskId, runId, content);
+    const panel = runStore.getPanelByRunId(streamingTaskId, runId);
     if (panel && panel.currentIteration > 0) {
-      runStore.appendAgentTrace(taskId.value, runId, {
+      runStore.appendAgentTrace(streamingTaskId, runId, {
         iteration: panel.currentIteration,
         kind: 'llm_text',
         content,
@@ -107,21 +98,30 @@ const { startStream, stopStream } = useSse({
     }
   },
   onComplete: (runId, data) => {
-    runStore.completeRun(taskId.value, runId, data.output, data.latencyMs, data.thinkingOutput);
+    runStateChecks.delete(runId);
+    runStore.completeRun(streamingTaskId, runId, data.output, data.totalMs, data.thinkingOutput);
+    void loadCompletedRunInput(streamingTaskId, runId);
   },
   onError: (runId, errMsg) => {
-    runStore.errorRun(taskId.value, runId, errMsg);
+    if (runId) runStateChecks.delete(runId);
+    runStore.errorRun(streamingTaskId, runId, errMsg);
   },
-  onDone: () => {
-    runStore.finishRun(taskId.value);
-    loadTask();
+  onTerminated: (data) => {
+    runStateChecks.delete(data.runId);
+    runStore.terminateRun(streamingTaskId, data);
+  },
+  onStatusUnconfirmed: (runId) => {
+    const panel = runStore.getPanelByRunId(streamingTaskId, runId);
+    if (panel && isUnfinishedRun(panel.status)) runStateChecks.add(runId);
   },
   onAgentIteration: (runId, iteration) => {
-    runStore.setAgentIteration(taskId.value, runId, iteration);
+    runStore.setAgentIteration(streamingTaskId, runId, iteration);
   },
   onToolCall: (runId, data) => {
-    runStore.appendAgentTrace(taskId.value, runId, {
-      iteration: 0, // filled by agent_iteration separately
+    const panel = runStore.getPanelByRunId(streamingTaskId, runId);
+    if (!panel) return;
+    runStore.appendAgentTrace(streamingTaskId, runId, {
+      iteration: panel.currentIteration,
       kind: 'tool_call',
       content: '',
       toolName: data.toolName,
@@ -131,8 +131,10 @@ const { startStream, stopStream } = useSse({
     });
   },
   onToolResult: (runId, data) => {
-    runStore.appendAgentTrace(taskId.value, runId, {
-      iteration: 0,
+    const panel = runStore.getPanelByRunId(streamingTaskId, runId);
+    if (!panel) return;
+    runStore.appendAgentTrace(streamingTaskId, runId, {
+      iteration: panel.currentIteration,
       kind: 'tool_result',
       content: data.result,
       toolCallId: data.toolCallId,
@@ -142,39 +144,92 @@ const { startStream, stopStream } = useSse({
   },
 });
 
-const isStreaming = computed(() => runStore.isStreaming);
+async function loadCompletedRunInput(id: string, runId: string) {
+  const signal = viewSignal;
+  try {
+    const run = await getRun(runId, signal);
+    if (!signal.aborted && taskId.value === id && run.taskId === id && run.id === runId && run.status === 'completed') {
+      completedRunInputs.set(runId, run.inputSnapshot);
+    }
+  } catch {
+    // 整批结束时会重新加载任务记录。
+  }
+}
 
-async function loadTask() {
+async function loadTask(silent = false) {
+  const signal = viewSignal;
+  const id = taskId.value;
   loading.value = true;
   loadError.value = '';
   try {
-    task.value = await getTask(taskId.value);
-    if (task.value?.defaultTargets && task.value.defaultTargets.length > 0) {
-      targets.value = task.value.defaultTargets;
+    const loaded = await getTask(id, signal);
+    if (signal.aborted) return;
+    task.value = loaded;
+    if (!silent && loaded.defaultTargets?.length) {
+      targets.value = loaded.defaultTargets;
     }
+    if (!isStreaming.value) {
+      for (const run of loaded.runs ?? []) runStore.restoreRun(run);
+    }
+    return loaded;
   } catch (err) {
-    loadError.value = err instanceof Error ? err.message : 'Failed to load task';
+    if (!signal.aborted && !silent) {
+      loadError.value = err instanceof Error ? err.message : 'Failed to load task';
+    }
   } finally {
-    loading.value = false;
+    if (!signal.aborted) loading.value = false;
   }
 }
 
 async function runTargets() {
-  if (targets.value.length === 0) return;
-  runStore.clearRun(taskId.value);
-  const targetList = targets.value.map((t) => ({
-    providerId: t.providerId,
-    providerName: t.providerName,
-    modelId: t.modelId,
-  }));
-  runStore.startRun(taskId.value, targetList);
-  syncFromStore();
-  await startStream(getRunStreamUrl(taskId.value), {
+  if (!targets.value.length || loading.value || taskRunning.value) return;
+  const signal = viewSignal;
+  const id = taskId.value;
+  streamingTaskId = id;
+  missingRunLookups = 3;
+  runStore.startRun(id, targets.value);
+  await startStream(getRunStreamUrl(id), {
     targets: targets.value.map((t) => ({
       providerId: t.providerId,
       modelId: t.modelId,
     })),
   });
+  if (!signal.aborted) await loadTask(true);
+}
+
+function canCancelRun(panel: RunPanel) {
+  return !!panel.runId && (panel.status === 'pending' || panel.status === 'running');
+}
+
+async function requestCancellation(panel: RunPanel) {
+  const runId = panel.runId;
+  if (!runId || !canCancelRun(panel) || cancelRequests.has(runId) || runStateChecks.has(runId)) return;
+  const signal = viewSignal;
+  const id = taskId.value;
+  cancelRequests.add(runId);
+  try {
+    const confirmed = await ElMessageBox.confirm(
+      t('taskDetail.confirmCancelRun', { model: `${panel.providerName} / ${panel.modelId}` }),
+      t('taskDetail.confirmCancelRunTitle'),
+      { confirmButtonText: t('taskDetail.cancelRun'), cancelButtonText: t('taskDetail.keepRunning'), type: 'warning' },
+    ).then(() => true, () => false);
+    if (!confirmed || signal.aborted) return;
+    const active = runStore.getPanelByRunId(id, runId);
+    if (!active || !canCancelRun(active)) return;
+    const result = await cancelRun(runId, signal);
+    if (signal.aborted || !isUnfinishedRun(active.status)) return;
+    if (result.id !== runId || result.status === 'pending' || result.status === 'running') {
+      ElMessage.error(t('taskDetail.cancelFailed'));
+    } else if (result.status === 'cancelling') {
+      runStore.markCancelling(id, runId);
+    } else {
+      runStateChecks.add(runId);
+    }
+  } catch {
+    if (!signal.aborted) ElMessage.error(t('taskDetail.cancelFailed'));
+  } finally {
+    if (!signal.aborted) cancelRequests.delete(runId);
+  }
 }
 
 async function submitScore(panel: RunPanel) {
@@ -211,11 +266,47 @@ const showAiScoreDialog = ref(false);
 const aiScoreTargetRunId = ref<string>('');
 const aiScoreTargetRunLabel = ref('');
 const judgeModelId = ref('');
+const includeAttachmentContents = ref(false);
 const aiScoreLoading = ref(false);
 const aiScoreError = ref('');
 const allJudgeModels = ref<ModelInfo[]>([]);
 
 const scoringRunIds = ref<Set<string>>(new Set());
+const selectedJudge = computed(() => allJudgeModels.value.find(model => model.id === judgeModelId.value));
+const aiScoreAttachments = computed(() => inputsByRunId.value.get(aiScoreTargetRunId.value)?.attachmentFiles ?? []);
+const aiScoreReady = computed(() => !!selectedJudge.value && !aiScoreUnavailableReason(aiScoreTargetRunId.value) &&
+  (!aiScoreAttachments.value.length || includeAttachmentContents.value));
+
+watch(judgeModelId, () => { includeAttachmentContents.value = false; }, { flush: 'sync' });
+
+// 前端仅筛查快照元数据；原件、指纹和大小由服务端核验。
+const judgeTextExtensions = new Set('txt md csv json js ts jsx tsx py java c cpp h rs go rb php html css xml yaml yml toml ini cfg log sql sh bat'.split(' '));
+const judgeNativeTypes = new Map([
+  ['pdf', 'application/pdf'], ['png', 'image/png'],
+  ['jpg', 'image/jpeg'], ['jpeg', 'image/jpeg'], ['gif', 'image/gif'],
+]);
+
+function judgeAttachmentType(name: string) {
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0) return;
+  const extension = name.slice(dot + 1).toLowerCase();
+  return judgeTextExtensions.has(extension) ? 'text' : judgeNativeTypes.get(extension);
+}
+
+function canScoreAttachment(file: NonNullable<RunInputSnapshot['attachmentFiles']>[number]) {
+  const format = judgeAttachmentType(file.originalName);
+  if (!format || format !== judgeAttachmentType(file.filename) || !/^[\da-f]{64}$/u.test(file.sha256 ?? '')) return false;
+  const mime = (file.mimeType.split(';', 1)[0] ?? '').trim().toLowerCase();
+  if (format !== 'text') return mime === format || mime === 'application/octet-stream';
+  return mime !== 'application/pdf' && !/^(image|video|audio|font)\//u.test(mime);
+}
+
+function aiScoreUnavailableReason(runId: string) {
+  const snapshot = inputsByRunId.value.get(runId);
+  if (!snapshot) return inputsByRunId.value.has(runId) ? 'runInput.aiScoreUnavailable' : 'runInput.waiting';
+  const files = snapshot.attachmentFiles;
+  if (files?.length && (snapshot.mode !== 'agentic' || !files.every(canScoreAttachment))) return 'runInput.aiScoreAttachmentUnavailable';
+}
 
 const judgeModelsByProvider = computed(() => {
   const groups: Record<string, ModelInfo[]> = {};
@@ -235,15 +326,18 @@ async function loadJudgeModels() {
 }
 
 function openAiScoreDialog(runId: string, label: string) {
+  if (aiScoreLoading.value || aiScoreUnavailableReason(runId)) return;
   aiScoreTargetRunId.value = runId;
   aiScoreTargetRunLabel.value = label;
   judgeModelId.value = '';
+  includeAttachmentContents.value = false;
   aiScoreError.value = '';
   showAiScoreDialog.value = true;
 }
 
 function closeAiScoreDialog() {
   showAiScoreDialog.value = false;
+  includeAttachmentContents.value = false;
 }
 
 async function handleDeleteAiScore(runId: string, index: number) {
@@ -257,22 +351,29 @@ async function handleDeleteAiScore(runId: string, index: number) {
 }
 
 async function submitAiScore() {
-  if (!aiScoreTargetRunId.value || !judgeModelId.value) return;
-  const model = allJudgeModels.value.find((m) => m.id === judgeModelId.value);
-  if (!model) return;
+  const runId = aiScoreTargetRunId.value;
+  const model = selectedJudge.value;
+  if (!runId || !model || !aiScoreReady.value || aiScoreLoading.value) return;
+  const signal = viewSignal;
+  const files = aiScoreAttachments.value;
+  const consent = files.length > 0 && includeAttachmentContents.value;
   aiScoreLoading.value = true;
   aiScoreError.value = '';
   try {
-    const res = await aiScoreRun(aiScoreTargetRunId.value, model.providerId, model.modelId);
+    const res = await aiScoreRun(runId, model.providerId, model.modelId, consent ? {
+      includeAttachmentContents: true,
+      includeNativeFiles: files.some(file => judgeAttachmentType(file.originalName) !== 'text') ? true : undefined,
+    } : undefined);
+    if (signal.aborted) return;
     if (res.processing) {
-      scoringRunIds.value = new Set(scoringRunIds.value).add(aiScoreTargetRunId.value);
+      scoringRunIds.value = new Set(scoringRunIds.value).add(runId);
     }
     closeAiScoreDialog();
-    if (res.processing) pollAiScore(aiScoreTargetRunId.value);
+    if (res.processing) pollAiScore(runId);
   } catch (err) {
-    aiScoreError.value = err instanceof Error ? err.message : 'AI score failed';
+    if (!signal.aborted) aiScoreError.value = err instanceof Error ? err.message : 'AI score failed';
   } finally {
-    aiScoreLoading.value = false;
+    if (!signal.aborted) aiScoreLoading.value = false;
   }
 }
 
@@ -284,6 +385,10 @@ async function pollAiScore(runId: string) {
         setTimeout(poll, 1500);
       } else {
         scoringRunIds.value = new Set([...scoringRunIds.value].filter((id) => id !== runId));
+        if (status.error) {
+          ElMessage.error(status.error);
+          return;
+        }
         const refreshedTask = await getTask(taskId.value);
         const updatedRun = refreshedTask.runs?.find((r: any) => r.id === runId);
         if (updatedRun?.aiScores) {
@@ -298,7 +403,55 @@ async function pollAiScore(runId: string) {
   setTimeout(poll, 1500);
 }
 
-const activePanels = computed(() => Object.values(runPanels));
+const allPanels = computed(() => Object.values(runPanels));
+const activePanels = computed(() => allPanels.value.filter(panel => isStreaming.value || panel.runId || panel.status === 'error'));
+const awaitingPanels = computed(() => allPanels.value.filter(panel => isUnfinishedRun(panel.status)));
+const awaitingRunIds = computed(() => awaitingPanels.value.flatMap(panel => panel.runId ? [panel.runId] : []));
+const pollingRunIds = computed(() => awaitingPanels.value.flatMap(panel =>
+  panel.runId && (!isStreaming.value || panel.status === 'cancelling' || runStateChecks.has(panel.runId)) ? [panel.runId] : [],
+));
+const missingRunIds = computed(() => awaitingPanels.value.length > awaitingRunIds.value.length);
+const lookingUpRuns = ref(false);
+const taskRunning = computed(() => isStreaming.value || awaitingRunIds.value.length > 0 || lookingUpRuns.value);
+
+watchEffect(syncFromStore);
+
+watch([taskId, isStreaming, pollingRunIds, missingRunIds], ([id, streaming, ids, missing], [previousId], onCleanup) => {
+  if (id !== previousId) missingRunLookups = 3;
+  const lookupMissing = !streaming && missing;
+  if (!id || (!ids.length && (!lookupMissing || missingRunLookups === 0))) return;
+  const controller = new AbortController();
+  lookingUpRuns.value = lookupMissing && missingRunLookups > 0;
+  const poll = async () => {
+    if (lookupMissing && missingRunLookups > 0 && !loading.value) {
+      missingRunLookups--;
+      await loadTask(true);
+      if (controller.signal.aborted) return;
+      lookingUpRuns.value = missingRunLookups > 0;
+    }
+    const results = await Promise.allSettled(ids.map(runId => getRun(runId, controller.signal)));
+    if (controller.signal.aborted || taskId.value !== id) return;
+    for (const [index, result] of results.entries()) {
+      if (result.status !== 'fulfilled') continue;
+      const run = result.value;
+      if (run.taskId !== id || run.id !== ids[index]) continue;
+      if (run.status === 'pending' || run.status === 'running') continue;
+      if (task.value?.id === id) {
+        const otherRuns = task.value.runs?.filter(existing => existing.id !== run.id) ?? [];
+        task.value.runs = [run, ...otherRuns];
+      }
+      runStore.restoreRun(run);
+      if (!isUnfinishedRun(run.status)) runStateChecks.delete(run.id);
+    }
+    if (ids.length || (lookupMissing && missingRunLookups > 0)) timer = setTimeout(poll, 1_500);
+  };
+  let timer = setTimeout(poll, 1_500);
+  onCleanup(() => {
+    clearTimeout(timer);
+    controller.abort();
+    lookingUpRuns.value = false;
+  });
+}, { immediate: true });
 
 const pastRuns = computed<TaskRun[]>(() => {
   if (!task.value?.runs) return [];
@@ -332,54 +485,44 @@ function formatLatency(ms: number | null | undefined) {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-onMounted(async () => {
-  await loadTask();
-  syncFromStore();
+watch(taskId, async (id, _previous, onCleanup) => {
+  const view = new AbortController();
+  viewSignal = view.signal;
+  onCleanup(() => {
+    view.abort();
+    stopStream();
+  });
+  if (!id) return;
+
+  task.value = null;
+  completedRunInputs.clear();
+  cancelRequests.clear();
+  runStateChecks.clear();
+  targets.value = [];
+  expandedRunId.value = null;
+  expandedThinking.value.clear();
+  scoringRunIds.value = new Set();
+  aiScoreLoading.value = false;
+  closeAiScoreDialog();
+  const loaded = await loadTask();
+  if (view.signal.aborted) return;
   await loadJudgeModels();
+  if (view.signal.aborted) return;
 
-  if (task.value?.runs) {
-    const runningRuns = task.value.runs.filter(r => r.status === 'running');
-    if (runningRuns.length > 0 && !runStore.getRun(taskId.value)) {
-      const targetList = runningRuns.map(r => ({
-        providerId: r.providerId || '',
-        providerName: r.provider?.name || 'Unknown',
-        modelId: r.modelId,
-      }));
-      runStore.startRun(taskId.value, targetList);
-      for (const r of runningRuns) {
-        runStore.setRunId(taskId.value, r.providerId || '', r.modelId, r.id);
-        if (r.thinkingOutput) {
-          runStore.appendThinking(taskId.value, r.id, r.thinkingOutput);
-        }
-        if (r.output) {
-          runStore.appendDelta(taskId.value, r.id, r.output);
-        }
-        if (r.aiScores && r.aiScores.length > 0) {
-          runStore.setRunAiScores(taskId.value, r.id, r.aiScores);
-        }
+  for (const r of loaded?.runs ?? []) {
+    if (r.status !== 'completed') continue;
+    try {
+      const status = await getAiScoreStatus(r.id);
+      if (view.signal.aborted) return;
+      if (status.processing) {
+        scoringRunIds.value = new Set(scoringRunIds.value).add(r.id);
+        pollAiScore(r.id);
       }
-      syncFromStore();
-    }
-
-    for (const r of task.value.runs) {
-      try {
-        const status = await getAiScoreStatus(r.id);
-        if (status.processing) {
-          scoringRunIds.value = new Set(scoringRunIds.value).add(r.id);
-          pollAiScore(r.id);
-        }
-      } catch { /* ignore */ }
+    } catch {
+      if (view.signal.aborted) return;
     }
   }
-  syncTimer = setInterval(syncFromStore, 100);
-});
-
-onUnmounted(() => {
-  if (syncTimer) {
-    clearInterval(syncTimer);
-    syncTimer = null;
-  }
-});
+}, { immediate: true });
 </script>
 
 <template>
@@ -404,11 +547,15 @@ onUnmounted(() => {
           <el-button @click="router.push({ name: 'compare', params: { taskId: task.id } })">
             {{ t('taskDetail.compareRuns') }}
           </el-button>
+          <el-button @click="router.push({ name: 'compare', params: { taskId: task.id }, query: { mode: 'blind' } })">
+            {{ t('blind.title') }}
+          </el-button>
           <el-button type="danger" @click="handleDeleteTask">{{ t('common.delete') }}</el-button>
         </div>
       </div>
 
       <el-card class="task-info">
+        <h2>{{ t('runInput.current') }}</h2>
         <el-row :gutter="24">
           <el-col :span="12">
             <div class="info-col">
@@ -430,6 +577,8 @@ onUnmounted(() => {
         </div>
       </el-card>
 
+      <TaskCriteriaCard :key="task.id" :task-id="task.id" :criteria="task.criteria ?? []" @saved="task.criteria = $event" />
+
       <el-card>
         <h2>{{ t('taskDetail.runOnModels') }}</h2>
         <p class="section-desc">{{ t('taskDetail.runOnModelsDesc') }}</p>
@@ -437,11 +586,11 @@ onUnmounted(() => {
         <div class="run-actions">
           <el-button
             type="primary"
-            :disabled="targets.length === 0 || isStreaming"
-            :loading="isStreaming"
+            :disabled="targets.length === 0 || loading || taskRunning"
+            :loading="taskRunning"
             @click="runTargets"
           >
-            {{ isStreaming ? t('taskDetail.running') : t('taskDetail.runButton', { count: targets.length }) }}
+            {{ taskRunning ? t('taskDetail.running') : t('taskDetail.runButton', { count: targets.length }) }}
           </el-button>
           <el-button
             v-if="isStreaming"
@@ -450,6 +599,15 @@ onUnmounted(() => {
           >{{ t('taskDetail.stop') }}</el-button>
         </div>
       </el-card>
+
+      <el-alert
+        v-if="!isStreaming && awaitingPanels.length"
+        :title="t('taskDetail.liveUpdatesStopped')"
+        :description="missingRunIds ? t('taskDetail.runStartUnconfirmed') : undefined"
+        type="info"
+        show-icon
+        :closable="false"
+      />
 
       <div v-if="activePanels.length > 0" class="run-panels">
         <h2>{{ t('taskDetail.liveOutput') }}</h2>
@@ -462,11 +620,24 @@ onUnmounted(() => {
               :content="panel.content"
               :thinking-content="panel.thinkingContent"
               :status="panel.status"
-              :latency-ms="panel.latencyMs"
+              :total-ms="panel.totalMs"
               :error="panel.error"
               :agent-trace="panel.agentTrace"
               :current-iteration="panel.currentIteration"
-            />
+            >
+              <template #actions>
+                <el-button
+                  v-if="panel.runId && canCancelRun(panel)"
+                  size="small"
+                  type="danger"
+                  plain
+                  :loading="cancelRequests.has(panel.runId)"
+                  :disabled="runStateChecks.has(panel.runId)"
+                  @click="requestCancellation(panel)"
+                >{{ t('taskDetail.cancelRun') }}</el-button>
+              </template>
+            </StreamingOutput>
+            <RunInput v-if="panel.runId && inputsByRunId.has(panel.runId)" :snapshot="inputsByRunId.get(panel.runId)" />
             <div v-if="panel.status === 'completed' && panel.runId" class="score-block">
               <el-card shadow="hover">
                 <h3>{{ t('taskDetail.scoreThis') }}</h3>
@@ -501,11 +672,14 @@ onUnmounted(() => {
                   <el-button
                     size="small"
                     :loading="scoringRunIds.has(panel.runId!)"
-                    :disabled="scoringRunIds.has(panel.runId!)"
-                    @click="openAiScoreDialog(panel.runId!, `${panel.providerName} / ${panel.modelId}`)"
+                    :disabled="aiScoreLoading || !!aiScoreUnavailableReason(panel.runId) || scoringRunIds.has(panel.runId)"
+                    @click="openAiScoreDialog(panel.runId, `${panel.providerName} / ${panel.modelId}`)"
                   >
-                    {{ scoringRunIds.has(panel.runId!) ? t('taskDetail.scoring') : t('taskDetail.aiScore') }}
+                    {{ scoringRunIds.has(panel.runId) ? t('taskDetail.scoring') : t('taskDetail.aiScore') }}
                   </el-button>
+                  <span v-if="aiScoreUnavailableReason(panel.runId)" class="ai-score-unavailable">
+                    {{ t(aiScoreUnavailableReason(panel.runId)!) }}
+                  </span>
                 </div>
 
                 <div v-if="panel.aiScores && panel.aiScores.length > 0" class="ai-score-section">
@@ -564,12 +738,13 @@ onUnmounted(() => {
                 >{{ t(`status.${r.status}`) }}</el-tag>
               </div>
               <div class="run-stats">
-                <span v-if="r.latencyMs != null" class="stat">{{ formatLatency(r.latencyMs) }}</span>
+                <span v-if="r.totalMs != null" class="stat">{{ t('compare.duration') }} · {{ formatLatency(r.totalMs) }}</span>
                 <span v-if="r.score != null" class="stat score">★ {{ r.score }}/5</span>
                 <span class="stat">{{ formatDate(r.createdAt) }}</span>
               </div>
             </div>
             <div v-if="expandedRunId === r.id" class="run-output">
+              <RunInput class="past-run-input" :snapshot="r.inputSnapshot" :error="r.inputSnapshotError" />
               <div v-if="r.thinkingOutput && !(r.agentTrace?.some((s: any) => s.kind === 'thinking'))" class="thinking-section-past">
                 <el-button
                   text
@@ -628,13 +803,17 @@ onUnmounted(() => {
                   <span v-if="r.scoreNote" class="score-note">{{ r.scoreNote }}</span>
                 </div>
                 <el-button
+                  v-if="r.status === 'completed'"
                   size="small"
                   :loading="scoringRunIds.has(r.id)"
-                  :disabled="scoringRunIds.has(r.id)"
+                  :disabled="aiScoreLoading || !!aiScoreUnavailableReason(r.id) || scoringRunIds.has(r.id)"
                   @click.stop="openAiScoreDialog(r.id, `${r.provider?.name || t('common.unknown')} / ${r.modelId}`)"
                 >
                   {{ scoringRunIds.has(r.id) ? t('taskDetail.scoring') : t('taskDetail.aiScore') }}
                 </el-button>
+                <span v-if="r.status === 'completed' && aiScoreUnavailableReason(r.id)" class="ai-score-unavailable">
+                  {{ t(aiScoreUnavailableReason(r.id)!) }}
+                </span>
               </div>
             </div>
           </div>
@@ -645,7 +824,7 @@ onUnmounted(() => {
       <el-dialog
         v-model="showAiScoreDialog"
         :title="t('taskDetail.aiScoreDialog')"
-        width="480px"
+        width="min(480px, 92vw)"
         :close-on-click-modal="false"
         @close="closeAiScoreDialog"
       >
@@ -654,7 +833,7 @@ onUnmounted(() => {
         </p>
         <el-form label-position="top">
           <el-form-item :label="t('taskDetail.judgeModel')">
-            <el-select v-model="judgeModelId" style="width: 100%" :placeholder="t('taskDetail.judgeModelPlaceholder')">
+            <el-select v-model="judgeModelId" :disabled="aiScoreLoading" style="width: 100%" :placeholder="t('taskDetail.judgeModelPlaceholder')">
               <el-option-group
                 v-for="(models, providerId) in judgeModelsByProvider"
                 :key="providerId"
@@ -670,13 +849,27 @@ onUnmounted(() => {
             </el-select>
           </el-form-item>
         </el-form>
+        <fieldset v-if="aiScoreAttachments.length" class="attachment-consent">
+          <legend>{{ t('taskDetail.judgeAttachments') }}</legend>
+          <p>{{ t('taskDetail.judgeAttachmentPrivacy') }}</p>
+          <ul>
+            <li v-for="file in aiScoreAttachments" :key="file.filename">{{ file.originalName }}</li>
+          </ul>
+          <p v-if="selectedJudge">{{ t('taskDetail.judgeAttachmentRecipient', {
+            judge: `${selectedJudge.provider?.name || selectedJudge.providerId} / ${selectedJudge.name || selectedJudge.modelId}`,
+          }) }}</p>
+          <label class="attachment-consent-label">
+            <input v-model="includeAttachmentContents" type="checkbox" :disabled="!selectedJudge || aiScoreLoading" />
+            {{ t('taskDetail.judgeAttachmentConsent') }}
+          </label>
+        </fieldset>
         <el-alert v-if="aiScoreError" :title="aiScoreError" type="error" show-icon style="margin-top: 8px" />
 
         <template #footer>
           <el-button @click="closeAiScoreDialog">{{ t('common.cancel') }}</el-button>
           <el-button
             type="primary"
-            :disabled="!judgeModelId || aiScoreLoading"
+            :disabled="!aiScoreReady || aiScoreLoading"
             :loading="aiScoreLoading"
             @click="submitAiScore"
           >
@@ -953,9 +1146,14 @@ onUnmounted(() => {
   padding: 12px;
 }
 
+.past-run-input { margin: 0 0 12px; }
+.ai-score-unavailable { color: var(--text-muted); font-size: 13px; }
+
 .ai-score-actions {
   margin-top: 10px;
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -963,6 +1161,7 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
   margin-top: 12px;
   padding-top: 12px;
@@ -1028,6 +1227,21 @@ onUnmounted(() => {
   margin: 0 0 16px;
   font-size: 13px;
   color: var(--text);
+}
+
+.attachment-consent {
+  min-width: 0;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow-wrap: anywhere;
+}
+
+.attachment-consent-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
 }
 
 @media (max-width: 600px) {

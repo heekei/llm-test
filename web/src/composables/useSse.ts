@@ -21,12 +21,24 @@ export interface SseCompletePayload {
   runId: string;
   output: string;
   thinkingOutput?: string | null;
-  latencyMs: number;
-  totalMs?: number;
+  latencyMs: number | null;
+  totalMs?: number | null;
 }
 export interface SseErrorPayload {
   type: 'error';
   runId?: string;
+  error: string;
+}
+export interface SseTerminatedPayload {
+  type: 'cancelled' | 'interrupted';
+  runId: string;
+  error?: string | null;
+  output?: string | null;
+  thinkingOutput?: string | null;
+}
+export interface SseStatusUnconfirmedPayload {
+  type: 'status_unconfirmed';
+  runId: string;
   error: string;
 }
 export interface SseDonePayload {
@@ -61,6 +73,8 @@ export type SseEvent =
   | SseCreatedPayload
   | SseCompletePayload
   | SseErrorPayload
+  | SseTerminatedPayload
+  | SseStatusUnconfirmedPayload
   | SseDonePayload
   | SseAgentIterationPayload
   | SseToolCallPayload
@@ -72,7 +86,8 @@ export interface UseSseOptions {
   onDelta?: (runId: string, content: string) => void;
   onComplete?: (runId: string, data: SseCompletePayload) => void;
   onError?: (runId: string | undefined, error: string) => void;
-  onDone?: () => void;
+  onTerminated?: (data: SseTerminatedPayload) => void;
+  onStatusUnconfirmed?: (runId: string) => void;
   onAgentIteration?: (runId: string, iteration: number) => void;
   onToolCall?: (runId: string, data: SseToolCallPayload) => void;
   onToolResult?: (runId: string, data: SseToolResultPayload) => void;
@@ -83,10 +98,9 @@ export function useSse(opts: UseSseOptions = {}) {
   let controller: AbortController | null = null;
 
   async function startStream(url: string, body: unknown): Promise<void> {
-    if (isStreaming.value) {
-      stopStream();
-    }
-    controller = new AbortController();
+    stopStream();
+    const stream = new AbortController();
+    controller = stream;
     isStreaming.value = true;
     try {
       const res = await fetch(url, {
@@ -96,19 +110,14 @@ export function useSse(opts: UseSseOptions = {}) {
           Accept: 'text/event-stream',
         },
         body: JSON.stringify(body),
-        signal: controller.signal,
+        signal: stream.signal,
       });
+      if (stream.signal.aborted) return;
       if (!res.ok || !res.body) {
-        let msg = `HTTP ${res.status}`;
-        try {
-          const txt = await res.text();
-          if (txt) msg = txt;
-        } catch (_) {
-          /* ignore */
+        const message = await res.text().catch(() => '');
+        if (!stream.signal.aborted) {
+          opts.onError?.(undefined, message || `HTTP ${res.status}`);
         }
-        opts.onError?.(undefined, msg);
-        opts.onDone?.();
-        isStreaming.value = false;
         return;
       }
       const reader = res.body.getReader();
@@ -116,6 +125,7 @@ export function useSse(opts: UseSseOptions = {}) {
       let buffer = '';
       while (true) {
         const { value, done } = await reader.read();
+        if (stream.signal.aborted) return;
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         // SSE messages are separated by \n\n
@@ -126,21 +136,13 @@ export function useSse(opts: UseSseOptions = {}) {
           handleRawEvent(rawEvent);
         }
       }
-      // Process anything remaining
-      if (buffer.trim()) {
-        handleRawEvent(buffer);
-      }
-    } catch (err: unknown) {
-      if (controller?.signal.aborted) {
-        // intentional stop
-      } else {
-        const msg =
-          err instanceof Error ? err.message : 'Unknown stream error';
-        opts.onError?.(undefined, msg);
-      }
+    } catch {
+      // 传输失败无法确定服务端运行的结果。
     } finally {
-      isStreaming.value = false;
-      opts.onDone?.();
+      if (controller === stream) {
+        controller = null;
+        isStreaming.value = false;
+      }
     }
   }
 
@@ -181,8 +183,14 @@ export function useSse(opts: UseSseOptions = {}) {
       case 'error':
         opts.onError?.(evt.runId, evt.error);
         break;
+      case 'cancelled':
+      case 'interrupted':
+        opts.onTerminated?.(evt);
+        break;
+      case 'status_unconfirmed':
+        opts.onStatusUnconfirmed?.(evt.runId);
+        break;
       case 'done':
-        // onDone called in finally block
         break;
       case 'agent_iteration':
         opts.onAgentIteration?.(evt.runId, evt.iteration);

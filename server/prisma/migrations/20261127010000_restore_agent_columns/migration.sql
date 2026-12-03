@@ -1,0 +1,8 @@
+ALTER TABLE "Task" ADD COLUMN "mode" TEXT NOT NULL DEFAULT 'simple';
+ALTER TABLE "Task" ADD COLUMN "tools" TEXT;
+ALTER TABLE "Task" ADD COLUMN "maxIterations" INTEGER;
+ALTER TABLE "Task" ADD COLUMN "agentTimeoutSec" INTEGER;
+ALTER TABLE "Task" ADD COLUMN "dockerImage" TEXT;
+ALTER TABLE "TaskRun" ADD COLUMN "agentTrace" TEXT;
+ALTER TABLE "TaskRun" ADD COLUMN "agentStats" TEXT;
+ALTER TABLE "TaskRun" ADD COLUMN "sandboxId" TEXT;

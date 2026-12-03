@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
-import { reactive, ref } from 'vue';
-import type { AgentTraceStep } from '../types';
+import { reactive } from 'vue';
+import type { AgentTraceStep, TaskRun } from '../types';
+import type { SseTerminatedPayload } from '../composables/useSse';
 
 export interface RunPanel {
   key: string;
@@ -8,14 +9,14 @@ export interface RunPanel {
   providerId: string;
   providerName: string;
   modelId: string;
-  status: 'pending' | 'running' | 'completed' | 'error';
+  status: TaskRun['status'];
   content: string;
   thinkingContent: string;
-  latencyMs?: number | null;
+  totalMs?: number | null;
   error?: string | null;
   score?: number | null;
   scoreNote?: string;
-  aiScores?: any[] | null;
+  aiScores?: TaskRun['aiScores'];
   savingScore?: boolean;
   scoreError?: string;
   // Agentic fields
@@ -28,9 +29,12 @@ export interface ActiveRun {
   panels: Record<string, RunPanel>;
 }
 
+export function isUnfinishedRun(status: TaskRun['status']) {
+  return status === 'pending' || status === 'running' || status === 'cancelling';
+}
+
 export const useRunStore = defineStore('run', () => {
   const activeRuns = reactive<Record<string, ActiveRun>>({});
-  const isStreaming = ref(false);
 
   function getRun(taskId: string): ActiveRun | undefined {
     return activeRuns[taskId];
@@ -53,8 +57,6 @@ export const useRunStore = defineStore('run', () => {
       };
     }
     activeRuns[taskId] = { taskId, panels };
-    isStreaming.value = true;
-    return panels;
   }
 
   function setRunId(taskId: string, providerId: string, modelId: string, runId: string) {
@@ -92,7 +94,7 @@ export const useRunStore = defineStore('run', () => {
     }
   }
 
-  function completeRun(taskId: string, runId: string, output: string, latencyMs?: number | null, thinkingOutput?: string | null) {
+  function completeRun(taskId: string, runId: string, output: string, totalMs?: number | null, thinkingOutput?: string | null) {
     const run = activeRuns[taskId];
     if (!run) return;
     for (const key in run.panels) {
@@ -101,13 +103,13 @@ export const useRunStore = defineStore('run', () => {
         panel.status = 'completed';
         panel.content = output || panel.content;
         panel.thinkingContent = thinkingOutput || panel.thinkingContent;
-        panel.latencyMs = latencyMs ?? panel.latencyMs;
+        panel.totalMs = totalMs ?? panel.totalMs;
         break;
       }
     }
   }
 
-  function setRunAiScores(taskId: string, runId: string, aiScores: any[]) {
+  function setRunAiScores(taskId: string, runId: string, aiScores: NonNullable<TaskRun['aiScores']>) {
     const run = activeRuns[taskId];
     if (!run) return;
     for (const key in run.panels) {
@@ -133,7 +135,7 @@ export const useRunStore = defineStore('run', () => {
       }
     } else {
       for (const key in run.panels) {
-        if (run.panels[key].status === 'pending' || run.panels[key].status === 'running') {
+        if (run.panels[key].status === 'pending' && !run.panels[key].runId) {
           run.panels[key].status = 'error';
           run.panels[key].error = error;
         }
@@ -141,23 +143,45 @@ export const useRunStore = defineStore('run', () => {
     }
   }
 
-  function finishRun(taskId: string) {
-    const run = activeRuns[taskId];
-    if (!run) return;
-    for (const key in run.panels) {
-      if (run.panels[key].status === 'running') {
-        run.panels[key].status = 'completed';
-      }
-    }
-    isStreaming.value = false;
+  function markCancelling(taskId: string, runId: string) {
+    const panel = getPanelByRunId(taskId, runId);
+    if (panel && isUnfinishedRun(panel.status)) panel.status = 'cancelling';
   }
 
-  function clearRun(taskId: string) {
-    delete activeRuns[taskId];
+  function terminateRun(taskId: string, data: SseTerminatedPayload) {
+    const panel = getPanelByRunId(taskId, data.runId);
+    if (!panel || !isUnfinishedRun(panel.status)) return;
+    panel.status = data.type;
+    panel.error = data.error;
+    panel.content = data.output ?? panel.content;
+    panel.thinkingContent = data.thinkingOutput ?? panel.thinkingContent;
   }
 
-  function isTaskRunning(): boolean {
-    return isStreaming.value;
+  function restoreRun(data: TaskRun) {
+    const { taskId, id, modelId, status } = data;
+    const knownPanel = getPanelByRunId(taskId, id);
+    const unfinished = isUnfinishedRun(status);
+    if ((!knownPanel && !unfinished) || (knownPanel && unfinished && status !== 'cancelling')) return;
+    if (knownPanel && !isUnfinishedRun(knownPanel.status) && unfinished) return;
+
+    const run = activeRuns[taskId] ?? (activeRuns[taskId] = { taskId, panels: {} });
+    const panel = knownPanel ?? (run.panels[id] = {
+      key: id, providerId: data.providerId ?? '', modelId, providerName: data.provider?.name ?? 'Unknown',
+      status, content: '', thinkingContent: '', agentTrace: [], currentIteration: 0,
+    });
+    Object.assign(panel, {
+      runId: id,
+      status,
+      content: data.output ?? (status === 'completed' ? '' : panel.content),
+      thinkingContent: data.thinkingOutput ?? panel.thinkingContent,
+      error: data.error,
+      totalMs: data.totalMs,
+      score: data.score,
+      scoreNote: data.scoreNote ?? undefined,
+      aiScores: data.aiScores,
+      agentTrace: data.agentTrace ?? panel.agentTrace,
+      currentIteration: data.agentStats?.iterations ?? panel.currentIteration,
+    });
   }
 
   function getPanelByRunId(taskId: string, runId: string): RunPanel | undefined {
@@ -199,7 +223,6 @@ export const useRunStore = defineStore('run', () => {
 
   return {
     activeRuns,
-    isStreaming,
     getRun,
     startRun,
     setRunId,
@@ -208,9 +231,9 @@ export const useRunStore = defineStore('run', () => {
     completeRun,
     setRunAiScores,
     errorRun,
-    finishRun,
-    clearRun,
-    isTaskRunning,
+    markCancelling,
+    terminateRun,
+    restoreRun,
     appendAgentTrace,
     setAgentIteration,
     getPanelByRunId,

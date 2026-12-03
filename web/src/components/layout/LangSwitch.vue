@@ -5,7 +5,11 @@ const { locale } = useI18n();
 
 function toggle() {
   locale.value = locale.value === 'zh-CN' ? 'en' : 'zh-CN';
-  localStorage.setItem('lang', locale.value);
+  try {
+    localStorage.setItem('lang', locale.value);
+  } catch {
+    // 语言仍在当前页面生效，只是不会保留到下次访问。
+  }
 }
 </script>
 

@@ -29,9 +29,9 @@ A self-hosted web platform for comparing LLM performance across multiple models 
 
 ### Prerequisites
 
-- Node.js 18+
+- Node.js 22.x (22.12 or newer) or 24 LTS
 - npm 9+
-- Docker (optional, for agentic sandbox mode)
+- Simple mode does not need Docker. Agentic mode requires a running Docker daemon and a local sandbox image. Build the default image from the repository root with `docker build -t agent-sandbox:latest server/docker`. A sandbox startup failure never falls back to executing tools on the host. Custom images must provide `sleep` on `PATH`; the platform uses it instead of the image's entrypoint to bound the sandbox lifetime.
 
 ### Setup
 
@@ -44,11 +44,15 @@ npm install
 # Configure
 cd server
 cp .env.example .env
-# Edit .env — set ENCRYPTION_KEY (generate with: openssl rand -hex 32)
-
-# Initialize database
+# Set ENCRYPTION_KEY in server/.env (generate with: openssl rand -hex 32)
 cd ..
-npm run prisma:migrate
+
+# Copy this printed line into server/.env, replacing its DATABASE_URL.
+# This keeps the application and the deployment pointed at the same file.
+printf 'DATABASE_URL="file:%s/server/prisma/dev.db"\n' "$PWD"
+
+# Initialize that database
+DATABASE_URL="file:$PWD/server/prisma/dev.db" npm run prisma:deploy
 npm run prisma:generate
 ```
 
@@ -67,14 +71,39 @@ npm run dev:web
 1. Open http://localhost:5173/providers
 2. Click "Add Provider"
 3. Fill in: Name, API Base URL, API Key, Adapter Type (openai/anthropic)
-4. Click "Fetch Models" to pull available models from the API
+4. Optionally click **Fetch Models**. You can also select the provider and enter a model ID in the task form without caching its model list.
 
 ### Run Your First Evaluation
 
 1. Go to http://localhost:5173/tasks
 2. Click "New Task" and pick a template or write your own prompt
 3. Open the task detail page, add target models, and hit "Run"
-4. Watch streaming results, then use AI Scoring for automated evaluation
+4. Watch streaming results, then use AI Scoring for automated evaluation.
+5. Once two runs of the same task have completed with non-empty answers, open **Blind review** from the task or comparison page. Choose the runs, read the shuffled answers, and save your verdict and reason to reveal the identities. The decision remains on the comparison page; no model call is made.
+
+New runs retain the original prompts and requested settings. Editing a task does not change the evidence for earlier runs. The snapshot describes the request, not provider-side effective parameters. Older runs without a snapshot remain available for human review. In both modes, total time uses the saved start and end times; a missing timestamp leaves it unavailable.
+
+**AI scoring with attachments:** New agentic runs verify each attachment's SHA-256 before staging it. Judges can receive full UTF-8 text (up to 64 KiB of text in total), as well as original PDFs and still PNG, JPEG and GIF images (up to 5 MiB across all files). Select a judge that supports the format. Original files may contain metadata and require explicit consent for that judge; an older client's text-only consent does not authorize sending PDFs or images. Snapshots do not embed original files or credentials, though answers, tool traces and judge comments may quote file contents. Unverifiable originals are not sent. If the provider rejects a file or the judge reports it cannot read the evidence, no score is saved and there is no text-only retry.
+
+Stopping live updates disconnects the browser only. To stop a model, cancel that individual run (`POST /api/runs/:id/cancel`). Cancellation is idempotent: the owner aborts the upstream HTTP request and stops further Agent turns or tools; other runs continue. An accepted request can return `cancelling` before it becomes `cancelled`. Disconnecting cannot guarantee a provider stops computing or billing. After a worker crash, a healthy instance sharing the SQLite database marks expired runs `interrupted`, without retrying them or inventing a completion time. If Docker created a sandbox before the worker could start it, recovery matches the new container against its saved reservation and removes it without forcing or starting it. It leaves live runs and unrelated containers alone.
+
+Local SQLite files use WAL so history reads can overlap with run writes. All backend processes sharing a database must be on the same host and able to write to its directory. Do not use an NFS or SMB share for the database file.
+
+### Upgrading an existing database
+
+1. Stop **all** application instances and other database writers. The lease migration marks previously unowned `pending` / `running` records as `interrupted` once, retaining their saved content; completed records are unchanged. Back up the SQLite database using a SQLite-consistent backup, including any WAL state.
+2. Install the new dependencies, then run the following from the project root. This example uses the database from the setup instructions above. If your existing database is elsewhere, replace the URL with the **actual database used by the application**, expressed as an absolute `file:` URL. The safety check does not read `DATABASE_URL` from `.env`.
+
+   ```bash
+   DATABASE_URL="file:$PWD/server/prisma/dev.db" npm run prisma:deploy
+   npm run prisma:generate
+   ```
+
+The URL must use the literal, unencoded file path: for a path with spaces, quote the shell value, for example `DATABASE_URL="file:/path with spaces/app.db" npm run prisma:deploy`. On Windows, use the `/C:/...` form, for example `file:/C:/path with spaces/app.db`, with quoting appropriate to your shell. Do not use `%20` or other percent escapes. The command also rejects backslashes, control characters, trailing spaces and `.` or `..` path segments because the SQLite clients can interpret them differently.
+
+The deploy command checks migration checksums and the eight Agent column definitions. A normal database without those columns uses `prisma migrate deploy`. For a traceable older database that already has some or all of them, it adds only missing compatible columns, verifies them, and records the restoration migration before deploying the remaining migrations. Existing runs and blind reviews are retained. The command can be repeated after success or after an interruption between adding columns and recording the migration.
+
+The check intentionally stops for missing, changed, failed, or unknown migration history, incompatible fields, and unverified constraints or triggers. If it stops, keep the backup and investigate the reported schema/history mismatch; do not reset the database or mark migrations as applied without independent verification. Only local SQLite files are supported by this upgrade command. Run `npm run test:prisma-deploy` for the isolated temporary-database regression tests.
 
 ## Project Structure
 
@@ -113,10 +142,13 @@ llm-test/
 | GET | `/api/tasks` | List tasks |
 | POST | `/api/tasks` | Create task |
 | POST | `/api/tasks/:id/run` | Run task against targets (SSE) |
-| GET | `/api/runs` | List all runs |
+| GET | `/api/runs` | Full run records by default; `?view=history` returns a compact array with the original input snapshots and no answers, thinking output, agent traces or AI score details. |
+| GET | `/api/runs?view=history&page=1` | One page of up to 25 compact rows: `{items, page, pageSize, hasNext}`. Optional filters: `status`, `taskId`, `providerId`. Sort by `task`, `duration`, `score` or `created`; prefix with `-` for descending (default: `-created`). |
 | PATCH | `/api/runs/:id/score` | Set manual score |
 | POST | `/api/runs/:id/ai-score` | Trigger AI scoring |
 | GET | `/api/tasks/:taskId/compare` | Get comparison data for a task |
+
+`POST /api/tasks` accepts an optional `requestId` (32 lowercase hex characters). The value becomes the task ID. If a task already has that ID, the server returns `409` without changing it; after a lost response, use `GET /api/tasks/:id` to check what was saved. Omitting the ID still creates a separate task on each request. Deleting a task does not permanently reserve its ID. No migration is required for this feature.
 
 ## Architecture
 

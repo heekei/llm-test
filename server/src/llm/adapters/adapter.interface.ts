@@ -8,10 +8,22 @@ export interface StreamChatParams {
   userPrompt: string;
   temperature: number;
   maxTokens: number;
+  signal?: AbortSignal;
   /** Anthropic: extended thinking budget in tokens (min 1024, must be < maxTokens) */
   thinkingBudgetTokens?: number;
   /** OpenAI o-series: reasoning effort level ("low" | "medium" | "high") */
   reasoningEffort?: string;
+}
+
+export interface JudgeFile {
+  name: string;
+  mediaType: 'application/pdf' | 'image/png' | 'image/jpeg' | 'image/gif';
+  /** 不含 data URL 前缀的 Base64。 */
+  data: string;
+}
+
+export interface ChatParams extends StreamChatParams {
+  referenceFiles?: JudgeFile[];
 }
 
 // ---- Agentic evaluation types ----
@@ -73,6 +85,7 @@ export interface AgentChatParams {
   tools: ToolDefinition[];
   temperature: number;
   maxTokens: number;
+  signal?: AbortSignal;
   thinkingBudgetTokens?: number;
   reasoningEffort?: string;
 }
@@ -99,7 +112,7 @@ export interface LlmAdapter {
   /**
    * Non-streaming one-shot chat completion. Returns the full response text.
    */
-  chat(params: StreamChatParams): Promise<string>;
+  chat(params: ChatParams): Promise<string>;
 
   /**
    * Non-streaming agentic turn. Sends the full conversation + tool definitions

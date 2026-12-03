@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue';
 import { useI18n } from 'vue-i18n';
-import type { ModelInfo, RunTarget } from '../../types';
-import { getAllModels } from '../../api/providers';
+import type { ModelInfo, Provider, RunTarget } from '../../types';
+import { fetchProviderModels, getAllModels, listProviders } from '../../api/providers';
 import { ElMessage } from 'element-plus';
 
 const props = defineProps<{
@@ -14,6 +14,8 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n();
+const maxTargets = 8;
+const atLimit = computed(() => props.targets.length >= maxTargets);
 
 const selectedModelId = ref<string>('');
 const manualModelId = ref<string>('');
@@ -32,21 +34,45 @@ const modelsByProvider = computed(() => {
   return groups;
 });
 
-const providers = computed(() => {
-  return allModels.value
-    .map(m => m.provider)
-    .filter((p, i, arr) => p && arr.findIndex(x => x?.id === p.id) === i) as NonNullable<ModelInfo['provider']>[];
+const providers = ref<Provider[]>([]);
+const fetching = ref(false);
+
+defineExpose({
+  getProviderName: (id: string) => providers.value.find(provider => provider.id === id)?.name,
 });
 
 async function loadModels() {
   loadingModels.value = true;
   modelError.value = '';
+  const results = await Promise.allSettled([
+    getAllModels().then(models => { allModels.value = models; }),
+    listProviders().then(configured => {
+      providers.value = configured;
+      if (!configured.some(p => p.id === manualProviderId.value)) {
+        manualProviderId.value = configured.length === 1 ? configured[0]!.id : '';
+      }
+    }),
+  ]);
+  for (const result of results) {
+    if (result.status === 'rejected') modelError.value = String(result.reason?.message || result.reason);
+  }
+  if (!allModels.value.length) inputMode.value = 'manual';
+  else if (!providers.value.length) inputMode.value = 'select';
+  loadingModels.value = false;
+}
+
+async function fetchSelectedModels() {
+  if (!manualProviderId.value || fetching.value) return;
+  fetching.value = true;
+  modelError.value = '';
   try {
-    allModels.value = await getAllModels();
+    const models = await fetchProviderModels(manualProviderId.value);
+    await loadModels();
+    if (models.length && allModels.value.length) inputMode.value = 'select';
   } catch (err) {
-    modelError.value = err instanceof Error ? err.message : 'Failed to load models';
+    modelError.value = err instanceof Error ? err.message : String(err);
   } finally {
-    loadingModels.value = false;
+    fetching.value = false;
   }
 }
 
@@ -55,7 +81,7 @@ function addTarget() {
   let providerName = '';
   let modelId = '';
 
-  if (inputMode.value === 'manual') {
+  if (inputMode.value === 'manual' || !allModels.value.length) {
     providerId = manualProviderId.value;
     const provider = providers.value.find(p => p.id === providerId);
     if (!provider || !manualModelId.value.trim()) return;
@@ -104,13 +130,16 @@ onMounted(loadModels);
     </el-alert>
 
     <el-alert
-      v-if="!loadingModels && allModels.length === 0 && !modelError"
-      :title="t('modelSelector.noModelsCached')"
-      type="info"
-      show-icon
+      v-if="!loadingModels && !allModels.length && !modelError"
+      :title="providers.length ? t('modelSelector.noModelsCached') : t('providers.noProviders')"
+      type="info" :closable="false" show-icon
     />
+    <div v-if="!loadingModels && (!providers.length || inputMode === 'manual')" class="add-row">
+      <router-link :to="{ name: 'provider-new' }" target="_blank" rel="noopener">{{ t('modelSelector.addProviderTab') }}</router-link>
+      <el-button size="small" @click="loadModels">{{ t('modelSelector.refreshList') }}</el-button>
+    </div>
 
-    <el-radio-group v-if="allModels.length > 0" v-model="inputMode" class="mode-toggle">
+    <el-radio-group v-if="allModels.length && providers.length" v-model="inputMode" class="mode-toggle">
       <el-radio-button value="select">{{ t('modelSelector.selectCached') }}</el-radio-button>
       <el-radio-button value="manual">{{ t('modelSelector.manualInput') }}</el-radio-button>
     </el-radio-group>
@@ -137,12 +166,12 @@ onMounted(loadModels);
       </el-select>
       <el-button
         type="primary"
-        :disabled="!selectedModelId"
+        :disabled="atLimit || !selectedModelId"
         @click="addTarget"
       >{{ t('modelSelector.addTarget') }}</el-button>
     </div>
 
-    <div v-if="inputMode === 'manual' && providers.length > 0" class="manual-input">
+    <div v-if="(inputMode === 'manual' || !allModels.length) && providers.length" class="manual-input" @focusin="inputMode = 'manual'">
       <div class="add-row">
         <el-select v-model="manualProviderId" :placeholder="t('modelSelector.selectProviderPlaceholder')" style="flex: 1">
           <el-option
@@ -152,7 +181,9 @@ onMounted(loadModels);
             :value="p.id"
           />
         </el-select>
-        <div style="width: 110px"></div>
+        <el-button :disabled="!manualProviderId" :loading="fetching" @click="fetchSelectedModels">
+          {{ t('providers.fetchModels') }}
+        </el-button>
       </div>
       <div class="add-row">
         <el-input
@@ -163,7 +194,7 @@ onMounted(loadModels);
         />
         <el-button
           type="primary"
-          :disabled="!manualProviderId || !manualModelId.trim()"
+          :disabled="atLimit || !manualProviderId || !manualModelId.trim()"
           @click="addTarget"
         >{{ t('modelSelector.addTarget') }}</el-button>
       </div>
@@ -171,6 +202,7 @@ onMounted(loadModels);
 
     <div v-if="targets.length > 0" class="targets">
       <label>{{ t('modelSelector.selectedTargets') }} ({{ targets.length }})</label>
+      <p v-if="atLimit" role="status">{{ t('modelSelector.targetLimit', { max: maxTargets }) }}</p>
       <div class="chips">
         <el-tag
           v-for="(t, i) in targets"

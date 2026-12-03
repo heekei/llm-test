@@ -81,7 +81,7 @@ src/
 
 ### 加密
 
-API Key 使用 AES-256-CBC 加密存储，由 `EncryptionService` 管理。仅在执行 API 调用时解密。
+API Key 使用 AES-256-GCM 加密存储，由 `EncryptionService` 管理。仅在执行 API 调用时解密。
 
 ### Agentic 模式
 
@@ -89,7 +89,7 @@ API Key 使用 AES-256-CBC 加密存储，由 `EncryptionService` 管理。仅�
 
 1. 将对话历史 + 工具定义发送给 LLM
 2. 解析响应中的 text 和 tool_use 块
-3. 在 Docker 沙箱中执行工具调用（或本地回退）
+3. 仅在 Docker 沙箱内执行工具。沙箱不可用时任务报错，不会在宿主机上改用本地命令。
 4. 将工具结果作为 user 消息反馈给模型
 5. 重复以上步骤，直到无更多工具调用或达到最大迭代次数
 

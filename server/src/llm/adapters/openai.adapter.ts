@@ -3,6 +3,7 @@ import { Observable, Subject } from 'rxjs';
 import {
   LlmAdapter,
   StreamChatParams,
+  ChatParams,
   AgentChatParams,
   AgentTurnResponse,
   ContentBlock,
@@ -121,13 +122,32 @@ export class OpenAiAdapter implements LlmAdapter {
     return body;
   }
 
-  async chat(params: StreamChatParams): Promise<string> {
+  async chat(params: ChatParams): Promise<string> {
     const base = params.apiBaseUrl.replace(/\/+$/, '');
     const url = base.endsWith('/v1')
       ? `${base}/chat/completions`
       : `${base}/v1/chat/completions`;
 
     const body = this.buildChatBody(params, false);
+    const files = params.referenceFiles;
+    if (files?.length) {
+      const content: object[] = [{ type: 'text', text: params.userPrompt }];
+      for (const { name, mediaType, data } of files) {
+        const dataUrl = `data:${mediaType};base64,${data}`;
+        if (mediaType === 'application/pdf') {
+          content.push({
+            type: 'file',
+            file: { filename: name, file_data: dataUrl },
+          });
+        } else {
+          content.push(
+            { type: 'text', text: `参考附件：${JSON.stringify(name)}` },
+            { type: 'image_url', image_url: { url: dataUrl } },
+          );
+        }
+      }
+      body.messages.at(-1).content = content;
+    }
 
     const response = await fetch(url, {
       method: 'POST',
@@ -136,18 +156,24 @@ export class OpenAiAdapter implements LlmAdapter {
         Authorization: `Bearer ${params.apiKey}`,
       },
       body: JSON.stringify(body),
+      signal: params.signal,
+      redirect: 'manual',
+    }).catch(() => {
+      params.signal?.throwIfAborted();
+      throw new Error('API request failed');
     });
 
-    if (!response.ok)
-      throw new Error(`API error: ${response.status} ${await response.text()}`);
-
-    const data = await response.json();
-    const content = data.choices?.[0]?.message?.content;
-    if (typeof content !== 'string') {
-      Logger.warn('OpenAI chat response missing content', data);
-      return '';
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`API error: ${response.status}`);
     }
-    return content;
+
+    const data = await response.json().catch(() => {
+      params.signal?.throwIfAborted();
+      throw new Error('API response is not valid JSON');
+    });
+    const content = data?.choices?.[0]?.message?.content;
+    return typeof content === 'string' ? content : '';
   }
 
   private async doStreamChat(
@@ -169,6 +195,7 @@ export class OpenAiAdapter implements LlmAdapter {
           Authorization: `Bearer ${params.apiKey}`,
         },
         body: JSON.stringify(body),
+        signal: params.signal,
       });
 
       if (!response.ok)
@@ -182,11 +209,13 @@ export class OpenAiAdapter implements LlmAdapter {
 
       while (true) {
         const { done, value } = await reader.read();
+        params.signal?.throwIfAborted();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop()!;
         for (const line of lines) {
+          params.signal?.throwIfAborted();
           const trimmed = line.trim();
           if (!trimmed || !trimmed.startsWith('data: ')) continue;
           const data = trimmed.slice(6);
@@ -240,6 +269,7 @@ export class OpenAiAdapter implements LlmAdapter {
         Authorization: `Bearer ${params.apiKey}`,
       },
       body: JSON.stringify(body),
+      signal: params.signal,
     });
 
     if (!response.ok)
@@ -400,6 +430,7 @@ export class OpenAiAdapter implements LlmAdapter {
           Authorization: `Bearer ${params.apiKey}`,
         },
         body: JSON.stringify(body),
+        signal: params.signal,
       });
 
       if (!response.ok)
@@ -419,11 +450,13 @@ export class OpenAiAdapter implements LlmAdapter {
 
       while (true) {
         const { done, value } = await reader.read();
+        params.signal?.throwIfAborted();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop()!;
         for (const line of lines) {
+          params.signal?.throwIfAborted();
           const trimmed = line.trim();
           if (!trimmed || !trimmed.startsWith('data: ')) continue;
           const data = trimmed.slice(6);

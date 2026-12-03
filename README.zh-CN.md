@@ -29,9 +29,9 @@
 
 ### 环境要求
 
-- Node.js 18+
+- Node.js 22.x（22.12 或更新版本）或 24 LTS
 - npm 9+
-- Docker（可选，用于 Agentic 沙箱模式）
+- 普通模式无需 Docker。Agent 模式需要正在运行的 Docker 和本地沙箱镜像。可在仓库根目录用 `docker build -t agent-sandbox:latest server/docker` 构建默认镜像；沙箱启动失败不会改在宿主机执行工具。自定义镜像的 `PATH` 中必须有 `sleep`；平台用它替代镜像入口，限制沙箱寿命。
 
 ### 安装
 
@@ -44,11 +44,15 @@ npm install
 # 配置
 cd server
 cp .env.example .env
-# 编辑 .env — 设置 ENCRYPTION_KEY（生成命令：openssl rand -hex 32）
-
-# 初始化数据库
+# 在 server/.env 中设置 ENCRYPTION_KEY（生成命令：openssl rand -hex 32）
 cd ..
-npm run prisma:migrate
+
+# 将下面打印的整行复制到 server/.env，替换原来的 DATABASE_URL。
+# 这样应用启动与部署命令会使用同一个数据库文件。
+printf 'DATABASE_URL="file:%s/server/prisma/dev.db"\n' "$PWD"
+
+# 初始化该数据库
+DATABASE_URL="file:$PWD/server/prisma/dev.db" npm run prisma:deploy
 npm run prisma:generate
 ```
 
@@ -67,14 +71,39 @@ npm run dev:web
 1. 打开 http://localhost:5173/providers
 2. 点击"添加 Provider"
 3. 填写：名称、API Base URL、API Key、适配器类型（openai/anthropic）
-4. 点击"拉取模型"获取该 Provider 下的可用模型列表
+4. 可以点击「拉取模型」，也可以在任务的模型选择器里选择供应商并手填模型 ID，无需预先缓存。
 
 ### 第一次评测
 
 1. 进入 http://localhost:5173/tasks
 2. 点击"新建任务"，选择模板或自行编写提示词
 3. 进入任务详情页，添加目标模型，点击"运行"
-4. 观看流式输出，完成后可使用 AI 评分进行自动评测
+4. 观看流式输出，完成后可使用 AI 评分进行自动评测。
+5. 同一任务有两份已完成且非空的回答后，从详情页或比较页进入「两两盲评」。选择两次运行，匿名阅读 A/B 并写下理由，保存后揭晓身份。判断也会保留在该任务的比较页，不消耗模型额度。
+
+每条新运行保存当时的提示词和请求参数；改题不会改变旧运行的 AI 重评依据。快照记录请求配置，不代表供应商最终生效的参数。没有快照的旧记录仍可人工评审。两种模式的总耗时都从该次运行开始算至结束，缺少时间戳时不估算。
+
+**带附件的 AI 重评：** 新 Agent 运行会在文件放入工作目录前核对 SHA-256。裁判可接收完整 UTF-8 文本（合计最多 64 KiB），也可接收原始 PDF、静态 PNG、JPEG 和 GIF（所有附件合计最多 5 MiB）。请选用支持相应输入的裁判；原件可能包含元数据，必须在确认接收方后同意发送。旧客户端的纯文本授权不能用于发送 PDF 或图片。快照不内嵌原件或 API 凭据，但回答、工具轨迹或评语可能引用文件。找不到可核验的原件时不发请求；裁判拒收或报告无法判读时不存分，不丢掉附件按文本重试。
+
+「停止实时接收」只断开浏览器；要终止某个模型的推理，请对该条运行执行「取消运行」（`POST /api/runs/:id/cancel`）。重复取消不会重新执行或改变已有终态。页面可能先显示「取消中」，待执行实例断开上游 HTTP 请求、停止后续 Agent 回合及工具后显示「已取消」，不影响同批其他模型。断开连接不能保证供应商停止计算或计费。后端意外退出后，共用同一 SQLite 数据库的健康实例会把租约过期的运行标为「已中断」，不自动重跑，也不补造完成时刻。若 Docker 已经创建沙箱但后端还没有启动它，恢复程序会比对预登记凭据并非强制删除对应容器，不会启动容器，也不会删除健康运行或其他部署的容器。
+
+本地 SQLite 文件使用 WAL，让历史读取与运行写入可以并行。多个后端实例必须位于同一台主机，数据库目录须可写；不要用 NFS、SMB 等网络共享目录承载这个数据库。
+
+### 升级已有数据库
+
+1. 停止**所有**应用实例及其他数据库写入进程。租约迁移会将旧版本没有执行实例信息的 `pending` / `running` 记录一次性标为 `interrupted`，保留已保存内容，已结束的记录不变。使用 SQLite 一致性备份方式备份数据库，包括可能存在的 WAL 状态。
+2. 安装新版本依赖后，在项目根目录运行以下命令。示例使用上述安装步骤创建的数据库；如果已有数据库位于其他位置，请将 URL 替换为**应用实际使用的数据库**的绝对 `file:` 路径。安全检查不会从 `.env` 读取 `DATABASE_URL`。
+
+   ```bash
+   DATABASE_URL="file:$PWD/server/prisma/dev.db" npm run prisma:deploy
+   npm run prisma:generate
+   ```
+
+URL 必须使用未经编码的实际文件路径。路径包含空格时，请用 shell 引号包裹，例如 `DATABASE_URL="file:/path with spaces/app.db" npm run prisma:deploy`。Windows 使用 `/C:/...` 形式，例如 `file:/C:/path with spaces/app.db`，并按照所用 shell 的语法添加引号。不要使用 `%20` 或其他百分号转义。由于 SQLite 客户端可能对路径作不同解释，命令也会拒绝反斜杠、控制字符、路径末尾空格以及 `.` 或 `..` 路径段。
+
+部署命令会检查迁移校验和与 8 个 Agent 字段的定义。对于没有这些字段的正常旧库，直接运行 `prisma migrate deploy`；对于已有部分或全部兼容字段且历史可追踪的旧库，仅补齐缺失字段、验证后记录修复迁移，再执行其余迁移。已有运行记录和盲评会保留。成功后可以重复运行；如果在补齐字段与记录迁移之间中断，也可以重新运行。
+
+如果迁移历史缺失、变更、失败或无法识别，字段定义不兼容，或存在无法验证的约束或触发器，检查会停止。此时请保留备份并排查报告的结构或历史差异，不要重置数据库或未经独立验证就标记迁移完成。该升级命令仅支持本地 SQLite 文件。可运行 `npm run test:prisma-deploy`，使用隔离临时数据库执行回归测试。
 
 ## 项目结构
 
@@ -113,10 +142,13 @@ llm-test/
 | GET | `/api/tasks` | 获取任务列表 |
 | POST | `/api/tasks` | 创建任务 |
 | POST | `/api/tasks/:id/run` | 对目标模型运行任务（SSE 流） |
-| GET | `/api/runs` | 获取所有运行历史 |
+| GET | `/api/runs` | 默认返回完整运行记录数组。仅加 `?view=history` 返回含原始输入快照的精简数组，不含回答、思考正文、Agent 痕迹或 AI 评分明细。 |
+| GET | `/api/runs?view=history&page=1` | 返回 `{items, page, pageSize, hasNext}`，每页最多 25 条。可按 `status`、`taskId`、`providerId` 筛选；`sort` 支持 `task`、`duration`、`score`、`created`，前缀 `-` 表示倒序，默认 `-created`。 |
 | PATCH | `/api/runs/:id/score` | 手动打分 |
 | POST | `/api/runs/:id/ai-score` | 触发 AI 评分 |
 | GET | `/api/tasks/:taskId/compare` | 获取某任务下的对比数据 |
+
+`POST /api/tasks` 接受可选的 `requestId`（32 位小写十六进制字符串），将它用作任务 ID。若任务已存在，接口返回 `409`，不覆盖当前内容；响应丢失时可用 `GET /api/tasks/:id` 核对已保存的任务。不传编号时，每次请求仍独立创建。删除任务后不永久保留其编号。此功能无需新增数据库迁移。
 
 ## 架构
 

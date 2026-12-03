@@ -1,4 +1,7 @@
+import type { TaskCriterion } from '../types';
+
 export interface TaskTemplate {
+  criteria?: TaskCriterion[];
   title: string;
   description: string;
   category: 'reasoning' | 'coding' | 'creative' | 'knowledge' | 'instruction' | 'safety' | 'agentic';
@@ -69,6 +72,11 @@ export const TASK_TEMPLATES: TaskTemplate[] = [
   {
     title: '算法实现：二分查找',
     description: '测试代码编写能力和算法理解',
+    criteria: [
+      { kind: 'required', text: '目标不存在时返回 -1，包括空数组。' },
+      { kind: 'required', text: '目标存在时返回正确索引，并提供测试用例。' },
+      { kind: 'quality', text: '解释时间和空间复杂度，且与实现一致。' },
+    ],
     category: 'coding',
     systemPrompt: '你是一位经验丰富的软件工程师，擅长编写清晰、高效的代码。',
     prompt: `请用 Python 实现一个二分查找函数，要求：
