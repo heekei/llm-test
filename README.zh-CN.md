@@ -1,6 +1,6 @@
 # LLM Test Platform
 
-[English](README.md) | [模板清单](TEMPLATES.md) | [贡献指南](CONTRIBUTING.zh-CN.md)
+[English](README.md) | [快速开始](QUICKSTART.md) | [模板清单](TEMPLATES.md) | [贡献指南](CONTRIBUTING.zh-CN.md)
 
 一个自托管的 Web 平台，用于对比多个 LLM 模型在相同任务场景下的表现。定义评测任务，对不同模型运行测试，获取并排对比结果与 AI 自动评分。
 
@@ -23,7 +23,7 @@
 | 数据库 | SQLite via Prisma 7 + libSQL |
 | 前端 | Vue 3 + Vite + Element Plus |
 | 状态管理 | Pinia |
-| 运行环境 | Node.js 18+ |
+| 运行环境 | Node.js 22.x（22.12 或更新版本）或 24 LTS |
 
 ## 快速开始
 
@@ -66,6 +66,8 @@ npm run dev:server
 npm run dev:web
 ```
 
+平台目前没有内置身份验证。请在本机使用，或通过启用身份验证的反向代理提供远程访问，不要将页面或 API 直接暴露到公网。
+
 ### 添加 Provider
 
 1. 打开 http://localhost:5173/providers
@@ -75,11 +77,14 @@ npm run dev:web
 
 ### 第一次评测
 
-1. 进入 http://localhost:5173/tasks
-2. 点击"新建任务"，选择模板或自行编写提示词
-3. 进入任务详情页，添加目标模型，点击"运行"
-4. 观看流式输出，完成后可使用 AI 评分进行自动评测。
-5. 同一任务有两份已完成且非空的回答后，从详情页或比较页进入「两两盲评」。选择两次运行，匿名阅读 A/B 并写下理由，保存后揭晓身份。判断也会保留在该任务的比较页，不消耗模型额度。
+1. 进入 http://localhost:5173/tasks，点击「新建任务」。
+2. 填写任务名称和提示词，或从模板创建。系统提示词、验收标准、生成参数和 Agent 模式都在「高级设置」。
+3. 按需添加目标模型，再点击「创建任务」。这一步只保存任务，不运行模型。
+4. 进入任务详情后，按需补选或调整模型，再点击「运行」。
+5. 查看流式输出，完成后可使用「AI 评分」。
+6. 同一任务有两份已完成且非空的回答后，从详情页或比较页进入「两两盲评」。选择两次运行，匿名阅读 A/B 并写下理由，保存后揭晓身份。判断也会保留在该任务的比较页，不消耗模型额度。
+
+普通模式下可为支持该功能的目标模型分别设置「思考强度」（低、中、高）。选「沿用任务设置」时保持原有请求行为。选择模型不会自动识别其上下文窗口或最大输出长度。「最大 Token」是任务级的请求输出预算（默认 4096），不是模型上限。
 
 每条新运行保存当时的提示词和请求参数；改题不会改变旧运行的 AI 重评依据。快照记录请求配置，不代表供应商最终生效的参数。没有快照的旧记录仍可人工评审。两种模式的总耗时都从该次运行开始算至结束，缺少时间戳时不估算。
 
@@ -138,7 +143,9 @@ llm-test/
 |--------|------|-------------|
 | GET | `/api/providers` | 获取 Provider 列表 |
 | POST | `/api/providers` | 添加 Provider |
-| GET | `/api/models/:providerId` | 拉取并缓存 Provider 模型列表 |
+| GET | `/api/models` | 获取所有供应商的缓存模型 |
+| GET | `/api/providers/:providerId/models` | 获取指定供应商的缓存模型 |
+| POST | `/api/providers/:providerId/models/fetch` | 拉取并缓存指定供应商的模型列表 |
 | GET | `/api/tasks` | 获取任务列表 |
 | POST | `/api/tasks` | 创建任务 |
 | POST | `/api/tasks/:id/run` | 对目标模型运行任务（SSE 流） |
@@ -161,11 +168,12 @@ llm-test/
 
 ### SSE 流式流程
 
+POST 请求直接返回 `text/event-stream`，前端从同一响应读取事件。
+
 ```
 POST /api/tasks/:id/run
   → 创建 TaskRun 记录
-  → GET /api/runs/stream/:runId (SSE)
-    → created → delta/thinking → complete/error → done
+  → created → delta/thinking → complete/error/cancelled/interrupted → done
 ```
 
 ### AI 评分
@@ -174,7 +182,7 @@ POST /api/tasks/:id/run
 
 ### 加密
 
-API Key 使用 AES-256-CBC 加密存储。密钥由 `ENCRYPTION_KEY` 环境变量派生，仅在执行 API 调用时解密。
+API Key 使用 AES-256-GCM 加密存储。加密密钥由 `ENCRYPTION_KEY` 环境变量派生。
 
 ## 路线图
 

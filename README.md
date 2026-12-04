@@ -1,6 +1,6 @@
 # LLM Test Platform
 
-[中文文档](README.zh-CN.md) | [Templates](TEMPLATES.md) | [Contributing](CONTRIBUTING.md)
+[中文文档](README.zh-CN.md) | [Quick Start (中文)](QUICKSTART.md) | [Templates](TEMPLATES.md) | [Contributing](CONTRIBUTING.md)
 
 A self-hosted web platform for comparing LLM performance across multiple models and providers. Define evaluation tasks, run them against different models, and get side-by-side comparisons with AI-powered scoring.
 
@@ -23,7 +23,7 @@ A self-hosted web platform for comparing LLM performance across multiple models 
 | Database | SQLite via Prisma 7 + libSQL |
 | Frontend | Vue 3 + Vite + Element Plus |
 | State | Pinia |
-| Runtime | Node.js 18+ |
+| Runtime | Node.js 22.x (22.12 or newer) or 24 LTS |
 
 ## Quick Start
 
@@ -66,6 +66,8 @@ npm run dev:server
 npm run dev:web
 ```
 
+The platform has no built-in authentication. Run it locally or behind authenticated access controls; do not expose the UI or API directly to the public internet.
+
 ### Add a Provider
 
 1. Open http://localhost:5173/providers
@@ -75,11 +77,14 @@ npm run dev:web
 
 ### Run Your First Evaluation
 
-1. Go to http://localhost:5173/tasks
-2. Click "New Task" and pick a template or write your own prompt
-3. Open the task detail page, add target models, and hit "Run"
-4. Watch streaming results, then use AI Scoring for automated evaluation.
-5. Once two runs of the same task have completed with non-empty answers, open **Blind review** from the task or comparison page. Choose the runs, read the shuffled answers, and save your verdict and reason to reveal the identities. The decision remains on the comparison page; no model call is made.
+1. Go to http://localhost:5173/tasks and click **New Task**.
+2. Write a task title and prompt, or start from a template. **Advanced settings** contains the system prompt, acceptance criteria, generation settings, and Agentic mode.
+3. Optionally add target models, then click **Create Task**. This saves the task without running any models.
+4. On the task detail page, add or adjust targets as needed and click **Run**.
+5. Watch the streamed results and, if needed, use **AI Scoring**.
+6. Once two runs of the same task have completed with non-empty answers, open **Blind review** from the task or comparison page. Choose the runs, read the shuffled answers, and save your verdict and reason to reveal the identities. The decision remains on the comparison page; no model call is made.
+
+In Simple mode, you can set **Thinking effort** (Low, Medium, or High) for each target if the model and provider support it. Leaving it at **Use task settings** preserves the task's existing settings. The platform does not detect a selected model's context window or maximum output length. **Max Tokens** is the task-level output budget sent with the request (default: 4096), not the model's advertised limit.
 
 New runs retain the original prompts and requested settings. Editing a task does not change the evidence for earlier runs. The snapshot describes the request, not provider-side effective parameters. Older runs without a snapshot remain available for human review. In both modes, total time uses the saved start and end times; a missing timestamp leaves it unavailable.
 
@@ -138,7 +143,9 @@ llm-test/
 |--------|------|-------------|
 | GET | `/api/providers` | List providers |
 | POST | `/api/providers` | Add provider |
-| GET | `/api/models/:providerId` | Fetch & cache models from provider |
+| GET | `/api/models` | List cached models from all providers |
+| GET | `/api/providers/:providerId/models` | List cached models for a provider |
+| POST | `/api/providers/:providerId/models/fetch` | Fetch and cache the provider's model list |
 | GET | `/api/tasks` | List tasks |
 | POST | `/api/tasks` | Create task |
 | POST | `/api/tasks/:id/run` | Run task against targets (SSE) |
@@ -161,11 +168,12 @@ llm-test/
 
 ### SSE Streaming Flow
 
+The POST request itself returns `text/event-stream`; the client reads the events from that response.
+
 ```
 POST /api/tasks/:id/run
   → creates TaskRun records
-  → GET /api/runs/stream/:runId (SSE)
-    → created → delta/thinking → complete/error → done
+  → created → delta/thinking → complete/error/cancelled/interrupted → done
 ```
 
 ### AI Scoring
@@ -174,7 +182,7 @@ Calls a judge LLM to score outputs across 5 weighted dimensions. Supports multip
 
 ### Encryption
 
-API keys encrypted with AES-256-CBC at rest. Key derived from `ENCRYPTION_KEY` environment variable. Decrypted only when making API calls.
+API keys are encrypted at rest with AES-256-GCM. The encryption key is derived from the `ENCRYPTION_KEY` environment variable.
 
 ## Roadmap
 
