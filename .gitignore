@@ -3,4 +3,9 @@ dist/
 .env
 *.db
 *.db-journal
+*.db-shm
+*.db-wal
 .DS_Store
+/.playwright-mcp/
+/docs/superpowers/plans/2026-12-03-ux-audit-fixes.md
+product-ux-audit/
